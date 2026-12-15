@@ -25,10 +25,11 @@ export interface GoInvocation {
   url?: string;
   /** Values for `r.PathValue(name)`. */
   params?: Record<string, string>;
+  /** `Content-Type` is always `application/json` if there is a body. */
   headers?: Record<string, string | string[]>;
   /** Serialized to JSON. Leave it out to send no body. */
   body?: unknown;
-  /** UTF-8 encoded JSON to send as it is, instead of `body`. */
+  /** UTF-8 encoded JSON to send as it is, instead of `body`. Keeps integers above 2^53. */
   rawBody?: Buffer;
   /** Serialized to JSON for the `X-Nest-Identity` header. */
   identity?: unknown;

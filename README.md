@@ -151,10 +151,10 @@ handler may already have done its work, so do not simply call it again. An unkno
 
 ## What a Go handler receives
 
-This is what `@GoHandler()` routes send. `GoClient.invoke()` takes nothing from the current request: Go
-gets only the `url`, `params`, `headers`, `body` and `identity` that you pass, and a client that
-disconnects cancels the call only if you pass a `signal`. The options `identity`,
-`forwardRequestHeaders` and `forwardRawBody` do not apply to it.
+This is what `@GoHandler()` routes send. `GoClient.invoke()` takes nothing from the current
+request, not even its cancellation, and ignores the options `identity`, `forwardRequestHeaders` and
+`forwardRawBody`. Pass what Go needs: the `GoInvocation` type in
+[`src/go-client.ts`](src/go-client.ts) documents every field, including `signal` and `rawBody`.
 
 | In Go                             | Value                                                                    |
 | --------------------------------- | ------------------------------------------------------------------------ |
