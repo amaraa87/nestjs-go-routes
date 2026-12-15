@@ -228,6 +228,28 @@ describe('routes', () => {
     });
     try {
       assert.equal((await send(s.port, '; charset=UTF-8')).json.body, exact);
+      // Nest decodes this as accountId 1, and plain ASCII bytes say 2.
+      const utf7 = '{"accountId":2,"x":"+ACIALAAi-accountId+ACIAOg-1+ACwAIg-y+ACIAOgAi-"}';
+      for (const parameters of [
+        '; charset=utf-7',
+        '; charset =utf-7',
+        '; charset= utf-7',
+        '; x="; charset=utf-8"; charset=utf-7',
+        '; charset=utf-8; charset=utf-7',
+      ]) {
+        const { status, text } = await call(s.port, '/echo', {
+          method: 'POST',
+          body: utf7,
+          headers: { 'content-type': `application/json${parameters}` },
+        });
+        assert.ok(status >= 400 && status < 500, `${parameters}: ${status} ${text}`);
+      }
+      const marked = await call(s.port, '/echo', {
+        method: 'POST',
+        body: `\ufeff${exact}`,
+        headers: { 'content-type': 'application/json' },
+      });
+      assert.equal(marked.json.body, exact);
       const utf16 = await call(s.port, '/echo', {
         method: 'POST',
         body: Buffer.from(exact, 'utf16le'),
@@ -298,6 +320,8 @@ describe('routes', () => {
   it('passes redirects, without the HTML page that Go adds', async () => {
     const res = await call(t.port, '/redirect');
     assert.deepEqual([res.status, res.headers.location, res.text], [302, '/elsewhere', '']);
+    const withBody = await call(t.port, '/redirect?json');
+    assert.deepEqual([withBody.status, withBody.json], [303, { id: 1 }]);
   });
 
   it('adds to Vary and Set-Cookie instead of replacing them', async () => {

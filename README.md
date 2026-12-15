@@ -44,10 +44,20 @@ to build.
 
 ## Is it worth it?
 
-Often not. Every call to Go costs an extra hop, so routes that return small JSON or mostly wait for a
-database get slower. It can pay off for a route that keeps the CPU busy, because that work leaves the
-event loop of Node.js and can use other cores. Measure your own route first:
-[docs/benchmarks.md](docs/benchmarks.md) explains how we do it.
+Often not. On an Apple M6 with 12 cores we measured:
+
+| Route                                    | TypeScript   | Go route     |                  |
+| ---------------------------------------- | ------------ | ------------ | ---------------- |
+| Tiny JSON, 10 clients                    | 88,842 req/s | 35,000 req/s | **2.5× slower**  |
+| CSV aggregation, 1 client                | 12.2 ms CPU  | 6.4 ms CPU   | 1.9× less CPU    |
+| CSV aggregation, 10 clients              | 89 req/s     | 814 req/s    | 9× more requests |
+| CSV aggregation, 10 clients              | 11.7 ms CPU  | 11.4 ms CPU  | no CPU saving    |
+| Small TypeScript route during heavy work | 45.6 ms p50  | 2.2 ms p50   | event loop free  |
+
+Go helps a route that keeps the CPU busy, mostly because the work leaves the event loop of Node.js
+and can use other cores. Routes that return small JSON or wait for a database get slower. Measure
+your own route first. See [the benchmarks](docs/benchmarks.md) for everything, including the limits
+of these numbers.
 
 ## Try the demo
 
@@ -122,12 +132,15 @@ constructor(private readonly go: GoClient) {}
 @Post('forecast')
 async forecast(@Body() dto: ForecastDto) {
   const result = await this.go.invoke({ handler: 'reports/forecast', method: 'POST', body: dto });
+  if (result.status >= 400) throw new HttpException(result.text, result.status);
   return result.json();
 }
 ```
 
-`invoke()` resolves for every status that the handler chose. Check `result.status` if it can be an
-error. It throws only if the bridge itself fails.
+`invoke()` resolves for every status that the handler chose, so check `result.status`. It throws an
+`HttpException` in the cases under [Failures](#failures). After a 500, 503 or 504 the handler may
+already have done its work, so do not simply call it again. An unknown handler ID throws a plain
+`Error`, and only when it is called: the check at startup covers `@GoHandler()` routes alone.
 
 ## What a Go handler receives
 
@@ -217,7 +230,8 @@ nestjs-go-routes build|dev [--module ./go] [--routes routes] [--out ./dist/go-ro
 
 ## Deployment
 
-Copy the executable next to `dist` and `node_modules`. It must be built for the target platform:
+Deploy `dist`, which contains the executable, together with `node_modules`. `binary` must resolve from
+the directory you start Node.js in. Build for the target platform:
 
 ```sh
 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 npx nestjs-go-routes build
@@ -262,3 +276,7 @@ Fastify, Swagger types, and Unix sockets instead of loopback TCP.
 
 The idea of a `route.go` next to a JavaScript application comes from
 [Native Languages in Next.js](https://nextjs.org/blog/native-languages-in-nextjs).
+
+## License
+
+[MIT](LICENSE)

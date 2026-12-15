@@ -110,6 +110,9 @@ export function GoHandler(id: string): MethodDecorator {
   ) as MethodDecorator;
 }
 
+const UTF8_JSON = /^application\/json\s*(;\s*charset=("utf-8"|utf-8)\s*)?$/;
+const BYTE_ORDER_MARK = Buffer.from([0xef, 0xbb, 0xbf]);
+
 /** Express gives wildcard parameters as arrays of path segments. */
 function flattenParams(params: HttpRequest['params']): Record<string, string> {
   return Object.fromEntries(
@@ -144,8 +147,10 @@ function readBody(req: HttpRequest, raw: boolean): { body?: unknown; rawBody?: B
     return {};
   }
   if (!raw) return { body: req.body };
-  const charset = /;\s*charset="?([^\s;"]+)/.exec(contentType)?.[1];
-  if (charset !== undefined && charset !== 'utf-8') {
+  // Guards read the decoded body and Go reads these bytes, so both must mean the
+  // same. Express decodes other charsets, such as UTF-7, in which plain ASCII
+  // bytes can spell a different object. Accept exactly one spelling.
+  if (!UTF8_JSON.test(contentType)) {
     throw new UnsupportedMediaTypeException('This route only accepts UTF-8');
   }
   if (!req.rawBody) {
@@ -153,5 +158,7 @@ function readBody(req: HttpRequest, raw: boolean): { body?: unknown; rawBody?: B
       'forwardRawBody needs NestFactory.create(AppModule, { rawBody: true })',
     );
   }
-  return { rawBody: req.rawBody };
+  // Express skips a byte order mark, but encoding/json in Go rejects it.
+  const hasMark = req.rawBody.subarray(0, 3).equals(BYTE_ORDER_MARK);
+  return { rawBody: hasMark ? req.rawBody.subarray(3) : req.rawBody };
 }

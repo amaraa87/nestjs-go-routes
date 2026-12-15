@@ -15,7 +15,8 @@
     "type": "git",
     "url": "git+https://github.com/amaraa87/nestjs-go-routes.git"
   },
-  "license": "UNLICENSED",
+  "license": "MIT",
+  "author": "Amarsanaa Jargal",
   "private": true,
   "type": "commonjs",
   "main": "./dist/index.js",

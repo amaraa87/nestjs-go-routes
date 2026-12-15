@@ -8,6 +8,7 @@ import { describe, it } from 'node:test';
 import { Body, Controller, Get, Post, ValidationPipe } from '@nestjs/common';
 import { IsInt } from 'class-validator';
 import { GoClient, GoHandler } from '../src/index.js';
+import { PROTOCOL_VERSION } from '../src/protocol.js';
 import { call, fixtureBinary, isAlive, logs, postJson, startApp, until } from './support.js';
 
 @Controller()
@@ -110,7 +111,9 @@ describe('lifecycle', () => {
 
   it('kills a process that does not stop within the grace period', async () => {
     // Reports ready, then ignores its stdin closing.
-    const binary = script(`echo '{"protocol":1,"port":1,"handlers":[]}' >&3; exec sleep 600`);
+    const binary = script(
+      `echo '{"protocol":${PROTOCOL_VERSION},"port":1,"handlers":[]}' >&3; exec sleep 600`,
+    );
     const t = await startApp({}, { binary, shutdownGraceMs: 50 });
     const pid = (t.app.get(GoClient, { strict: false }) as any).supervisor.current.pid;
     assert.equal(isAlive(pid), true);

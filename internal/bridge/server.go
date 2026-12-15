@@ -345,7 +345,8 @@ func (r *recorder) send(w http.ResponseWriter, key string) {
 		}
 	}
 	body := r.body.Bytes()
-	if r.status >= 300 && r.status < 400 && r.sent.Get("Location") != "" {
+	if r.status >= 300 && r.status < 400 && r.sent.Get("Location") != "" &&
+		strings.HasPrefix(r.sent.Get("Content-Type"), "text/html") {
 		// http.Redirect adds a short HTML page that clients do not need.
 		body = nil
 		r.sent.Del("Content-Type")

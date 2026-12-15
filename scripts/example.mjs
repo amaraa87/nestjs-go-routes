@@ -99,6 +99,9 @@ async function smoke() {
       200,
       { requestedYear: 2026, forecast: { runtime: 'go', from: 2026, to: 2030 } },
     ]);
+    const status = async (path, init) => (await fetch(base + path, init)).status;
+    assert.equal(await status('/reports/summary', post({ amounts: [1e308, 1e308] })), 422);
+    assert.equal(await status(`/reports/forecast/${'9'.repeat(20)}`, { headers: auth }), 400);
     assert.equal((await read('/reports/forecast/soon', { headers: auth }))[0], 400);
     assert.deepEqual(await read('/reports/history', { headers: auth }), [
       200,

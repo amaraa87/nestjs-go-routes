@@ -130,9 +130,15 @@ function load(name, path, { concurrency, seconds, rate = 0 }) {
   let out = '';
   child.stdout.on('data', (d) => (out += d));
   return new Promise((r, reject) =>
-    child.on('exit', (code) =>
-      code === 0 ? r(JSON.parse(out)) : reject(new Error('load failed')),
-    ),
+    // Unlike 'exit', 'close' comes after all output has been read.
+    child.on('close', (code) => {
+      try {
+        if (code !== 0) throw new Error(`load exited with code ${code}`);
+        r(JSON.parse(out));
+      } catch (err) {
+        reject(err);
+      }
+    }),
   );
 }
 

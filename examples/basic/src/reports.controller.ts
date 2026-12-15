@@ -1,4 +1,12 @@
-import { Controller, Get, Param, ParseIntPipe, Post, UseGuards } from '@nestjs/common';
+import {
+  Controller,
+  Get,
+  HttpException,
+  Param,
+  ParseIntPipe,
+  Post,
+  UseGuards,
+} from '@nestjs/common';
 import { GoClient, GoHandler } from 'nestjs-go-routes';
 import { ReportsGuard } from './reports.guard';
 
@@ -29,6 +37,8 @@ export class ReportsController {
       method: 'POST',
       body: { year },
     });
+    // invoke() resolves for every status that the handler chose.
+    if (result.status >= 400) throw new HttpException(result.text.trim(), result.status);
     return { requestedYear: year, forecast: result.json() };
   }
 

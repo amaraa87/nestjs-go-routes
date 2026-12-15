@@ -10,7 +10,8 @@ npm run format         # Prettier and gofmt
 ```
 
 The integration tests in `test/` start a real Nest application and a real Go executable, built from
-`test/fixtures/go` with the CLI. There are no mocks of either side.
+`test/fixtures/go` with the CLI. Only the lifecycle tests
+also use small shell scripts, which stand in for an executable that misbehaves.
 
 To test against Nest 12, install it without saving and run the tests again:
 

@@ -21,9 +21,15 @@ func POST(w http.ResponseWriter, r *http.Request) {
 	for _, amount := range input.Amounts {
 		total += amount
 	}
-	json.NewEncoder(w).Encode(map[string]any{
+	body, err := json.Marshal(map[string]any{
 		"runtime": "go",
 		"count":   len(input.Amounts),
 		"total":   total,
 	})
+	if err != nil { // the total is too large for JSON
+		http.Error(w, "the total is out of range", http.StatusUnprocessableEntity)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Write(body)
 }

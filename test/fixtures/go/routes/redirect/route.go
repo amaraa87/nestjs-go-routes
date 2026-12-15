@@ -2,7 +2,15 @@ package route
 
 import "net/http"
 
-func GET(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/elsewhere", http.StatusFound) }
+func GET(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Has("json") {
+		w.Header().Set("Location", "/elsewhere")
+		w.WriteHeader(http.StatusSeeOther)
+		w.Write([]byte(`{"id":1}`))
+		return
+	}
+	http.Redirect(w, r, "/elsewhere", http.StatusFound)
+}
 
 // POST sets headers that other layers set too, and suppresses one.
 func POST(w http.ResponseWriter, r *http.Request) {
