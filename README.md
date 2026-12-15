@@ -1,0 +1,264 @@
+# nestjs-go-routes
+
+Write individual NestJS routes in Go. Your guards, routing, TypeScript controllers and deployment
+stay as they are.
+
+```ts
+@Controller('reports')
+@UseGuards(ReportsGuard) // still runs in Nest, before Go
+export class ReportsController {
+  @Get('export')
+  @GoHandler('reports/export') // answered by go/routes/reports/export/route.go
+  exportReport() {
+    throw new Error('Go handler was not bound');
+  }
+
+  @Get('history') // an ordinary TypeScript route
+  history() {
+    return { runtime: 'typescript' };
+  }
+}
+```
+
+```go
+// go/routes/reports/export/route.go
+package route
+
+import (
+	"encoding/json"
+	"net/http"
+)
+
+func GET(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]string{"runtime": "go"})
+}
+```
+
+All handlers are compiled into one executable. Nest starts it once, keeps it running, and calls it
+over a private loopback connection. You deploy Node.js and that executable. Go itself is only needed
+to build.
+
+> **Status: early.** The bridge is tested end to end, but it has no production mileage, the API may
+> change, and it is not on npm yet.
+
+## Is it worth it?
+
+Often not. Every call to Go costs an extra hop, so routes that return small JSON or mostly wait for a
+database get slower. It can pay off for a route that keeps the CPU busy, because that work leaves the
+event loop of Node.js and can use other cores. Measure your own route first:
+[docs/benchmarks.md](docs/benchmarks.md) explains how we do it.
+
+## Try the demo
+
+You need Node.js 22.12 or newer and Go 1.24 or newer. In the repository root:
+
+```sh
+git clone https://github.com/amaraa87/nestjs-go-routes
+cd nestjs-go-routes
+npm ci
+npm run demo
+```
+
+In another terminal:
+
+```sh
+curl -i localhost:3000/health           # TypeScript
+curl -i localhost:3000/reports/export   # 401 from the Nest guard, Go is not called
+curl -i -H 'Authorization: Bearer demo-token' 'localhost:3000/reports/export?month=1&month=2'
+```
+
+The source is in [`examples/basic`](examples/basic).
+
+## Add it to your application
+
+1. Install it. Until it is on npm, build a tarball and install that:
+
+   ```sh
+   # in a clone of this repository
+   npm ci && npm pack
+   # in your application
+   npm install ../nestjs-go-routes/nestjs-go-routes-0.1.0.tgz
+   ```
+
+2. Create a Go module next to `src`, and a handler in it:
+
+   ```sh
+   mkdir -p go/routes/reports/export
+   (cd go && go mod init example.com/my-app)
+   # write go/routes/reports/export/route.go, as above
+   ```
+
+3. Import the module once, in your root module. It is global.
+
+   ```ts
+   @Module({
+     imports: [GoRoutesModule.forRoot({ binary: './dist/go-routes', timeoutMs: 5000 })],
+   })
+   export class AppModule {}
+   ```
+
+4. Build Go after Nest, because `nest build` can empty `dist`:
+
+   ```json
+   { "scripts": { "build": "nest build && nestjs-go-routes build" } }
+   ```
+
+5. Call `app.enableShutdownHooks()` in `main.ts`, or call `app.close()` yourself on `SIGTERM`, so
+   that running requests can finish.
+
+The handler ID is the folder of `route.go` below `go/routes`. Folder names may have lowercase
+letters, digits, `-` and `_`. A file can export `GET`, `POST` or both. A handler has no URL of its
+own: only a Nest route can expose it.
+
+## Validate with DTOs, then call Go
+
+`@GoHandler()` replaces the whole method, so parameter pipes would not run. Routes that have
+parameters are therefore refused at startup. Keep the method and call Go from it instead:
+
+```ts
+constructor(private readonly go: GoClient) {}
+
+@Post('forecast')
+async forecast(@Body() dto: ForecastDto) {
+  const result = await this.go.invoke({ handler: 'reports/forecast', method: 'POST', body: dto });
+  return result.json();
+}
+```
+
+`invoke()` resolves for every status that the handler chose. Check `result.status` if it can be an
+error. It throws only if the bridge itself fails.
+
+## What a Go handler receives
+
+| In Go                             | Value                                                                    |
+| --------------------------------- | ------------------------------------------------------------------------ |
+| `r.Method`, `r.URL`               | As the client sent them, with repeated query keys                        |
+| `r.PathValue("id")`               | Parameters of the Nest route, decoded                                    |
+| `r.Body`                          | The JSON body, see below                                                 |
+| `r.Header`                        | `Accept`, `Accept-Language`, `X-Request-Id`, trace headers, and your own |
+| `r.Header.Get("X-Nest-Identity")` | JSON from the `identity` option. A client cannot set it                  |
+| `r.Context()`                     | Ends at the deadline or when the client disconnects                      |
+
+Cookies and `Authorization` are not forwarded by default. Tell Go who the caller is like this:
+
+```ts
+GoRoutesModule.forRoot({
+  binary: './dist/go-routes',
+  identity: (context) => context.switchToHttp().getRequest().user, // set by your guard
+});
+```
+
+Nest has already parsed the body, so Go receives it serialized again: whitespace and duplicate keys
+are lost and **integers above 2^53 are rounded**. If that matters, set `forwardRawBody: true` and
+create the application with `{ rawBody: true }`.
+
+## What Nest still does
+
+| Runs                                             | Does not run                                                 |
+| ------------------------------------------------ | ------------------------------------------------------------ |
+| Middleware, CORS, body parser                    | The controller method                                        |
+| Global, controller and method guards             | Parameter pipes: refused at startup                          |
+| Global and controller interceptors               | Method interceptors above `@GoHandler()`: refused at startup |
+| `@HttpCode()`, if Go does not call `WriteHeader` | `@Redirect()`, `@Render()`, `@Sse()`: refused at startup     |
+| Exception filters, for failures of the bridge    | Exception filters, for a 4xx or 5xx that Go wrote            |
+
+Interceptors see the response of Go as a JSON string, not as an object. Swagger cannot see Go types,
+and Go cannot inject Nest providers.
+
+## Failures
+
+| What happened                                               | Client gets |
+| ----------------------------------------------------------- | ----------- |
+| Request body is not `application/json`                      | 415         |
+| Request body is over `maxRequestBytes`                      | 413         |
+| Handler panicked                                            | 500         |
+| Response is too large, invalid JSON, or an unsupported type | 502         |
+| Go process is down                                          | 503         |
+| Handler took longer than `timeoutMs`                        | 504         |
+
+Details go to the log and never to the client. Calls are never retried. After a crash the process is
+started again, up to five times with increasing delays. `GoClient.isReady()` tells whether it is up,
+for use in a readiness check.
+
+## Options
+
+| Option                   | Default        |                                                           |
+| ------------------------ | -------------- | --------------------------------------------------------- |
+| `binary`                 | required       | Path of the executable, relative to the working directory |
+| `timeoutMs`              | 5000           | Deadline of one call                                      |
+| `startupTimeoutMs`       | 10000          | How long the process may take to become ready             |
+| `shutdownGraceMs`        | 5000           | How long running handlers may take at shutdown            |
+| `maxRequestBytes`        | 1 MiB          | Express has its own limit too, 100 kB by default          |
+| `maxResponseBytes`       | 4 MiB          |                                                           |
+| `maxConnections`         | 128            | Concurrent calls to Go. Further calls wait                |
+| `identity`               | none           | What Go learns about the caller. May be async             |
+| `forwardRequestHeaders`  | `[]`           | More request headers for Go                               |
+| `forwardResponseHeaders` | `[]`           | More response headers for clients, such as `Set-Cookie`   |
+| `forwardRawBody`         | `false`        | Send the original bytes of the body                       |
+| `restart`                | 5, from 200 ms | `{ maxAttempts, initialDelayMs }`, or `false`             |
+| `watch`                  | `false`        | Development: swap the process when the executable changes |
+| `env`                    | `process.env`  | Environment of the Go process                             |
+
+`GoRoutesModule.forRootAsync({ imports, inject, useFactory })` takes them from a factory.
+
+## Development
+
+Run `nestjs-go-routes dev` next to `nest start --watch`, and set `watch: true` outside production.
+When a file in the Go module changes, the executable is rebuilt, a new process starts, and the old
+one finishes its requests and stops. After a compile error the last working version stays.
+
+Only files inside the Go module are watched. With `deleteOutDir` in `nest-cli.json`, put the
+executable outside `dist` in development, with `--out` and `binary`.
+
+```
+nestjs-go-routes build|dev [--module ./go] [--routes routes] [--out ./dist/go-routes]
+```
+
+## Deployment
+
+Copy the executable next to `dist` and `node_modules`. It must be built for the target platform:
+
+```sh
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 npx nestjs-go-routes build
+```
+
+[`examples/basic/Dockerfile`](examples/basic/Dockerfile) is a multi-stage build whose final image has
+no Go toolchain.
+
+## Supported versions
+
+Tested in CI on Linux (x64) and macOS (arm64), with Node.js 22 and 24, NestJS 11 and 12 on Express,
+and Go 1.24 and the latest stable release. Fastify is refused at startup. Windows is not supported.
+
+## Troubleshooting
+
+**"does not exist. Build it with nestjs-go-routes build"**: `binary` is relative to the directory you
+start Node in. If `nest build` ran last, it may have deleted the file.
+
+**"lacks handler(s) that routes are bound to"**: the executable is older than your routes. Build it
+again. The message lists the handlers it has.
+
+**Nest cannot resolve dependencies of `GoHandlerInterceptor`**: `GoRoutesModule.forRoot()` is not
+imported in the root module.
+
+**502 and "returned an unsupported response" in the log**: a handler wrote something other than JSON
+or `text/plain`, or JSON that is not valid.
+
+**`unrecognized configuration parameter "schema"` from Postgres**: Prisma's `?schema=public` is not a
+Postgres setting. Remove it from the URL before you give it to a Go driver.
+
+## Not there yet
+
+Streaming, multipart and raw bodies, methods other than GET and POST, routes generated from folders,
+Fastify, Swagger types, and Unix sockets instead of loopback TCP.
+
+## More
+
+- [Architecture](docs/architecture.md): the protocol, the process life cycle, and why it is built
+  this way
+- [Benchmarks](docs/benchmarks.md): method, all results, and how to run them
+- [Contributing](CONTRIBUTING.md)
+
+The idea of a `route.go` next to a JavaScript application comes from
+[Native Languages in Next.js](https://nextjs.org/blog/native-languages-in-nextjs).
