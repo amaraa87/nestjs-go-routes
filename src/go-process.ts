@@ -22,8 +22,12 @@ import {
 } from './protocol.js';
 
 const MAX_READY_BYTES = 1024 * 1024;
-/** More than a handler that respects its context needs to return. */
-const STUCK_AFTER_MS = 250;
+/**
+ * More than a handler that respects its context needs to return. Counted in
+ * ticks, so that time in which Node.js was too busy to read replies adds little.
+ */
+const STUCK_AFTER_TICKS = 5;
+const STUCK_TICK_MS = 50;
 
 export interface RawResponse {
   /** A ResponseMeta as JSON. */
@@ -64,7 +68,8 @@ export class GoProcess {
   /** Calls that wait for a place, oldest first. */
   private readonly queue = new Map<number, QueuedCall>();
   private lastCall = 0;
-  private unsent: Buffer[] = [];
+  private cancels: Buffer[] = [];
+  private flushing = false;
   private onIdle?: () => void;
   private stopping = false;
 
@@ -94,7 +99,7 @@ export class GoProcess {
     socket.on('close', () => this.rejectAll(() => new GoUnavailableException()));
     // Do not rely on end-of-file: a program that Go started could hold the other end.
     void exited.then(() => {
-      clearTimeout(this.stuckTimer);
+      this.stopStuckTimer();
       socket.destroy();
     });
   }
@@ -167,16 +172,21 @@ export class GoProcess {
     return new Promise((resolve, reject) => {
       const onAbort = () => this.cancel(call, new GoCallAbortedException());
       signal?.addEventListener('abort', onAbort, { once: true });
-      const timer = setTimeout(() => this.cancel(call, new GoTimeoutException()), timeoutMs);
+      const timer = setTimeout(
+        // The timer is late if Node.js was busy. A reply that came in time is read first.
+        () => setImmediate(() => this.cancel(call, new GoTimeoutException())),
+        timeoutMs,
+      );
       this.calls.set(call, { resolve, reject, timer, signal, onAbort, chunks: [], size: 0 });
       this.queue.set(call, { meta, body, deadline: performance.now() + timeoutMs });
-      this.sendQueued();
+      this.flushSoon();
     });
   }
 
   /** Lets running handlers finish, then makes sure that the process is gone. */
   async stop(): Promise<void> {
     this.stopping = true;
+    this.stopStuckTimer();
     const timer = setTimeout(
       () => this.child.kill('SIGKILL'),
       Math.min(this.options.shutdownGraceMs, MAX_DELAY_MS),
@@ -195,32 +205,38 @@ export class GoProcess {
     return this.lastCall;
   }
 
-  /** A handler that ignores its cancellation keeps its place until it returns. */
-  private sendQueued(): void {
+  /** Collects what one turn of the event loop sends into one system call. */
+  private flushSoon(): void {
+    if (this.flushing) return;
+    this.flushing = true;
+    setImmediate(() => {
+      this.flushing = false;
+      this.flush();
+    });
+  }
+
+  /**
+   * A call takes its place only now, so one that was cancelled before never had
+   * one. A handler that ignores its cancellation keeps its place until it returns.
+   */
+  private flush(): void {
+    if (this.socket.destroyed) return;
+    const { maxConcurrentCalls } = this.options;
+    const frames = this.cancels;
+    this.cancels = [];
     for (const [call, { meta, body, deadline }] of this.queue) {
-      if (this.running.size >= this.options.maxConcurrentCalls) return;
+      if (this.running.size >= maxConcurrentCalls) break;
       const timeoutMs = Math.ceil(deadline - performance.now());
       if (timeoutMs <= 0) {
-        // Its timer is late, because Node.js was busy.
         this.cancel(call, new GoTimeoutException());
         continue;
       }
       this.queue.delete(call);
       this.running.add(call);
-      this.write(encodeCall(call, meta, timeoutMs, body.length), body);
+      frames.push(encodeCall(call, meta, timeoutMs, body.length), body);
     }
-  }
-
-  /** Collects what one turn of the event loop sends into one system call. */
-  private write(...parts: Buffer[]): void {
-    if (this.unsent.length === 0) {
-      setImmediate(() => {
-        const batch = this.unsent;
-        this.unsent = [];
-        this.socket.write(Buffer.concat(batch));
-      });
-    }
-    this.unsent.push(...parts);
+    if (frames.length > 0) this.socket.write(Buffer.concat(frames));
+    if (this.abandoned === maxConcurrentCalls) this.startStuckTimer();
   }
 
   private onFrame(number: number, meta: Buffer, body: Buffer): void {
@@ -229,10 +245,9 @@ export class GoProcess {
       if (!call) {
         this.abandoned--;
         this.stuck = false;
-        clearTimeout(this.stuckTimer);
-        this.stuckTimer = undefined;
+        this.stopStuckTimer();
       }
-      this.sendQueued();
+      if (this.queue.size > 0) this.flushSoon();
     }
     // Go also answers a call that was given up here.
     if (!call) return;
@@ -258,25 +273,29 @@ export class GoProcess {
     if (!call) return;
     this.remove(number, call);
     if (!this.queue.delete(number) && this.running.has(number)) {
-      this.write(encodeCancel(number));
+      this.cancels.push(encodeCancel(number));
       this.abandoned++;
-      if (this.abandoned === this.options.maxConcurrentCalls) this.startStuckTimer();
+      this.flushSoon();
     }
     call.reject(reason);
   }
 
   private startStuckTimer(): void {
-    const timer = setTimeout(() => {
-      // If Node.js was busy, replies may be waiting. They are read before this runs.
-      setImmediate(() => {
-        if (this.stuckTimer !== timer || this.stopping) return;
-        this.stuck = true;
-        this.logger.error(
-          'Go routes cannot run: handlers that ignore r.Context() have taken every place',
-        );
-      });
-    }, STUCK_AFTER_MS);
-    this.stuckTimer = timer;
+    if (this.stuckTimer || this.stuck || this.stopping) return;
+    let ticks = 0;
+    this.stuckTimer = setInterval(() => {
+      if (++ticks < STUCK_AFTER_TICKS) return;
+      this.stopStuckTimer();
+      this.stuck = true;
+      this.logger.error(
+        'Go routes cannot run: handlers that ignore r.Context() have taken every place',
+      );
+    }, STUCK_TICK_MS);
+  }
+
+  private stopStuckTimer(): void {
+    clearInterval(this.stuckTimer);
+    this.stuckTimer = undefined;
   }
 
   private rejectAll(reason: () => Error): void {

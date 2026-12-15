@@ -142,6 +142,60 @@ describe('lifecycle', () => {
     }
   });
 
+  it('does not send a call that expired or was cancelled in the turn that made it', async () => {
+    const t = await startApp({ controllers });
+    try {
+      const go = t.app.get(GoClient, { strict: false });
+      const count = (options: object) => go.invoke({ handler: 'count', method: 'GET', ...options });
+      const stop = new AbortController();
+      const refused = [
+        assert.rejects(count({ timeoutMs: 100 }), { status: 504 }),
+        assert.rejects(count({ signal: stop.signal }), { status: 499 }),
+      ];
+      stop.abort();
+      block(150);
+      await Promise.all(refused);
+      assert.equal((await count({})).json<any>().calls, 1);
+    } finally {
+      await t.close();
+    }
+  });
+
+  it('accepts a reply that came in time while Node.js was busy past the deadline', async () => {
+    const t = await startApp({ controllers });
+    try {
+      const go = t.app.get(GoClient, { strict: false });
+      const reply = go.invoke({ handler: 'count', method: 'GET', timeoutMs: 200 });
+      // The call is sent now, and its expired timer runs before the reply is read.
+      await new Promise(setImmediate);
+      block(400);
+      assert.equal((await reply).status, 200);
+    } finally {
+      await t.close();
+    }
+  });
+
+  it('does not call handlers stuck before they hear that they are cancelled', async () => {
+    const t = await startApp({ controllers }, { maxConcurrentCalls: 1 });
+    try {
+      const go = t.app.get(GoClient, { strict: false });
+      const stop = new AbortController();
+      const url = '/slow?ms=50000';
+      const slow = go.invoke({ handler: 'slow', method: 'GET', url, signal: stop.signal });
+      const refused = assert.rejects(slow, { status: 499 });
+      await new Promise((r) => setTimeout(r, 100));
+      logs.length = 0;
+      stop.abort();
+      block(400);
+      await refused;
+      const stats = await go.invoke({ handler: 'slow', method: 'POST' });
+      assert.deepEqual(stats.json(), { started: 1, cancelled: 1 });
+      assert.ok(!logs.some((l) => l.includes('have taken every place')), logs.join('\n'));
+    } finally {
+      await t.close();
+    }
+  });
+
   it('does not call handlers stuck that returned while Node.js was busy, or on shutdown', async () => {
     const t = await startApp({ controllers }, { maxConcurrentCalls: 1 });
     const giveUp = (ms: number) =>
