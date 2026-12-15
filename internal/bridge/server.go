@@ -4,8 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/subtle"
-	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +19,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -28,38 +28,35 @@ import (
 // The wire contract with the Node.js side is described in docs/architecture.md.
 // Any incompatible change must bump protocolVersion here and in src/protocol.ts.
 const (
-	protocolVersion  = 1
-	invokePath       = "/invoke"
-	capabilityHeader = "X-Bridge-Capability"
-	metaHeader       = "X-Bridge-Meta"
-	errorHeader      = "X-Bridge-Error"
-	identityHeader   = "X-Nest-Identity"
+	protocolVersion = 2
+	identityHeader  = "X-Nest-Identity"
+	maxMetaBytes    = 1 << 20
+	maxChunkBytes   = 64 << 10
 )
 
-// Codes sent in errorHeader. Details go to stderr, never over the wire.
+// Codes sent in responseMeta.Error. Details go to stderr, never over the wire.
 const (
-	errUnauthorized     = "unauthorized"
 	errBadRequest       = "bad_request"
 	errRequestTooLarge  = "request_too_large"
 	errNoHandler        = "no_handler"
 	errPanic            = "panic"
+	errTimeout          = "timeout"
 	errInvalidResponse  = "invalid_response"
 	errResponseTooLarge = "response_too_large"
 )
 
 // startConfig is the single JSON line the parent writes to stdin.
 type startConfig struct {
-	Protocol         int    `json:"protocol"`
-	Capability       string `json:"capability"`
-	MaxRequestBytes  int64  `json:"maxRequestBytes"`
-	MaxResponseBytes int    `json:"maxResponseBytes"`
-	ShutdownGraceMs  int64  `json:"shutdownGraceMs"`
+	Protocol         int   `json:"protocol"`
+	MaxRequestBytes  int64 `json:"maxRequestBytes"`
+	MaxResponseBytes int   `json:"maxResponseBytes"`
+	ShutdownGraceMs  int64 `json:"shutdownGraceMs"`
 }
 
-// readyMessage is the single JSON line written to file descriptor 3.
+// readyMessage is the JSON line that comes before the first frame. It is not a
+// frame itself, so that every version of the protocol can read it.
 type readyMessage struct {
 	Protocol int      `json:"protocol"`
-	Port     int      `json:"port"`
 	Handlers []string `json:"handlers"`
 }
 
@@ -79,21 +76,28 @@ type responseMeta struct {
 	Headers  map[string][]string `json:"headers"`
 }
 
+type responseFailure struct {
+	Error string `json:"error"`
+}
+
 // serve runs the bridge until the parent closes stdin, which happens on a
 // graceful stop and also when the parent dies for any reason.
 func serve(handlers map[string]http.HandlerFunc) {
 	log.SetFlags(0)
 	log.SetPrefix("[go-routes] ")
-	if err := run(handlers, os.Stdin, os.NewFile(3, "ready")); err != nil {
+	if err := run(handlers, os.Stdin, os.NewFile(3, "bridge")); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run(handlers map[string]http.HandlerFunc, stdin io.Reader, ready *os.File) error {
-	if _, err := ready.Stat(); err != nil {
+func run(handlers map[string]http.HandlerFunc, stdin io.Reader, socket *os.File) error {
+	conn, err := net.FileConn(socket)
+	if err != nil {
 		return errors.New("this executable is started by nestjs-go-routes inside a NestJS process; it cannot be run by hand")
 	}
-	syscall.CloseOnExec(int(ready.Fd()))
+	// conn is a duplicate that programs started by a handler do not inherit.
+	socket.Close()
+	defer conn.Close()
 
 	// Terminals and process managers signal the whole group. The parent decides
 	// when to stop, so that requests it is still draining can finish.
@@ -111,78 +115,129 @@ func run(handlers map[string]http.HandlerFunc, stdin io.Reader, ready *os.File) 
 	if cfg.Protocol != protocolVersion {
 		return fmt.Errorf("protocol mismatch: binary speaks %d, nestjs-go-routes speaks %d; rebuild with `nestjs-go-routes build`", protocolVersion, cfg.Protocol)
 	}
-	if len(cfg.Capability) < 32 {
-		return errors.New("start configuration has no usable capability")
-	}
 
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		return err
-	}
-	srv := &http.Server{
-		Handler:           newBridge(handlers, cfg),
-		ReadHeaderTimeout: 5 * time.Second,
-		MaxHeaderBytes:    1 << 20,
-	}
-	serveErr := make(chan error, 1)
-	go func() { serveErr <- srv.Serve(ln) }()
-
-	msg := readyMessage{Protocol: protocolVersion, Port: ln.Addr().(*net.TCPAddr).Port, Handlers: make([]string, 0, len(handlers))}
+	msg := readyMessage{Protocol: protocolVersion, Handlers: make([]string, 0, len(handlers))}
 	for key := range handlers {
 		msg.Handlers = append(msg.Handlers, key)
 	}
 	sort.Strings(msg.Handlers)
-	if err := json.NewEncoder(ready).Encode(msg); err != nil {
+	if err := json.NewEncoder(conn).Encode(msg); err != nil {
 		return fmt.Errorf("reporting readiness: %w", err)
 	}
-	ready.Close()
 
+	b := newBridge(handlers, cfg, conn)
+	disconnected := make(chan struct{})
+	go func() {
+		b.readFrames(conn)
+		close(disconnected)
+	}()
 	stdinClosed := make(chan struct{})
 	go func() {
 		io.Copy(io.Discard, in)
 		close(stdinClosed)
 	}()
-
 	select {
-	case err := <-serveErr:
-		return err
+	case <-disconnected:
 	case <-stdinClosed:
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(cfg.ShutdownGraceMs)*time.Millisecond)
-	defer cancel()
-	if err := srv.Shutdown(ctx); err != nil {
-		srv.Close()
+
+	idle := make(chan struct{})
+	go func() {
+		b.running.Wait()
+		close(idle)
+	}()
+	select {
+	case <-idle:
+	case <-time.After(time.Duration(cfg.ShutdownGraceMs) * time.Millisecond):
 	}
 	return nil
 }
 
+// bridge runs the calls that arrive on one socket. A frame is a header of three
+// little-endian uint32 (call number, length of the metadata, length of the
+// body), then the metadata as JSON, then the body.
 type bridge struct {
 	handlers map[string]http.HandlerFunc
 	cfg      startConfig
+	running  sync.WaitGroup
+
+	mu      sync.Mutex
+	cancels map[uint32]context.CancelFunc
+
+	writers atomic.Int32 // goroutines that hold or wait for writeMu
+	writeMu sync.Mutex
+	out     *bufio.Writer
 }
 
-func newBridge(handlers map[string]http.HandlerFunc, cfg startConfig) http.Handler {
-	return &bridge{handlers: handlers, cfg: cfg}
+func newBridge(handlers map[string]http.HandlerFunc, cfg startConfig, out io.Writer) *bridge {
+	return &bridge{
+		handlers: handlers,
+		cfg:      cfg,
+		cancels:  map[uint32]context.CancelFunc{},
+		out:      bufio.NewWriterSize(out, maxChunkBytes),
+	}
 }
 
-func (b *bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if subtle.ConstantTimeCompare([]byte(r.Header.Get(capabilityHeader)), []byte(b.cfg.Capability)) != 1 {
-		fail(w, http.StatusUnauthorized, errUnauthorized)
-		return
+// readFrames starts and cancels calls until the socket closes, which cancels
+// the calls that are still running.
+func (b *bridge) readFrames(socket io.Reader) error {
+	ctx, cancelAll := context.WithCancel(context.Background())
+	defer cancelAll()
+	in := bufio.NewReaderSize(socket, maxChunkBytes)
+	var head [12]byte
+	for {
+		if _, err := io.ReadFull(in, head[:]); err != nil {
+			return err
+		}
+		id := binary.LittleEndian.Uint32(head[0:])
+		metaLen := int64(binary.LittleEndian.Uint32(head[4:]))
+		bodyLen := int64(binary.LittleEndian.Uint32(head[8:]))
+		if metaLen == 0 {
+			b.mu.Lock()
+			if cancel := b.cancels[id]; cancel != nil {
+				cancel()
+			}
+			b.mu.Unlock()
+			continue
+		}
+		// Check the lengths before memory is set aside for them.
+		if metaLen > maxMetaBytes || bodyLen > b.cfg.MaxRequestBytes {
+			if _, err := io.CopyN(io.Discard, in, metaLen+bodyLen); err != nil {
+				return err
+			}
+			// This goroutine never writes: it has to keep reading cancellations.
+			go b.fail(id, errRequestTooLarge)
+			continue
+		}
+		data := make([]byte, metaLen+bodyLen)
+		if _, err := io.ReadFull(in, data); err != nil {
+			return err
+		}
+		callCtx, cancel := context.WithCancel(ctx)
+		b.mu.Lock()
+		b.cancels[id] = cancel
+		b.mu.Unlock()
+		b.running.Add(1)
+		go func() {
+			defer b.running.Done()
+			b.call(callCtx, id, data[:metaLen], data[metaLen:])
+			b.mu.Lock()
+			delete(b.cancels, id)
+			b.mu.Unlock()
+			cancel()
+		}()
 	}
-	if r.Method != http.MethodPost || r.URL.Path != invokePath {
-		fail(w, http.StatusNotFound, errBadRequest)
-		return
-	}
+}
+
+func (b *bridge) call(ctx context.Context, id uint32, rawMeta, body []byte) {
 	var meta requestMeta
-	raw, err := base64.RawURLEncoding.DecodeString(r.Header.Get(metaHeader))
-	if err != nil || json.Unmarshal(raw, &meta) != nil {
-		fail(w, http.StatusBadRequest, errBadRequest)
+	if json.Unmarshal(rawMeta, &meta) != nil {
+		b.fail(id, errBadRequest)
 		return
 	}
 	target, err := url.ParseRequestURI(meta.URL)
 	if err != nil {
-		fail(w, http.StatusBadRequest, errBadRequest)
+		b.fail(id, errBadRequest)
 		return
 	}
 
@@ -194,19 +249,10 @@ func (b *bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	key := lookup + " " + meta.ID
 	handler, ok := b.handlers[key]
 	if !ok {
-		fail(w, http.StatusNotFound, errNoHandler)
+		b.fail(id, errNoHandler)
 		return
 	}
 
-	// Read the whole body first: net/http only notices that the peer has gone
-	// away, and cancels the context, once the body has been consumed.
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, b.cfg.MaxRequestBytes))
-	if err != nil {
-		fail(w, http.StatusRequestEntityTooLarge, errRequestTooLarge)
-		return
-	}
-
-	ctx := r.Context()
 	if meta.TimeoutMs > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, time.Duration(meta.TimeoutMs)*time.Millisecond)
@@ -214,23 +260,72 @@ func (b *bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	rec := &recorder{header: http.Header{}, limit: b.cfg.MaxResponseBytes}
 	defer rec.close()
-	if !invoke(handler, rec, handlerRequest(ctx, r, meta, target, body), key) {
-		fail(w, http.StatusInternalServerError, errPanic)
+	if !invoke(handler, rec, handlerRequest(ctx, meta, target, body), key) {
+		b.fail(id, errPanic)
 		return
 	}
-	rec.send(w, key)
+	// The parent has the same deadline, but its clock may fire a little later. It
+	// must not take what a cancelled handler left behind for an answer.
+	if ctx.Err() == context.DeadlineExceeded {
+		b.fail(id, errTimeout)
+		return
+	}
+	response, body, code := rec.finish(key)
+	if code != "" {
+		b.fail(id, code)
+		return
+	}
+	b.reply(id, response, body)
 }
 
-// handlerRequest builds the request the user's handler sees. It starts from
-// nothing so that no bridge header can leak into it.
-func handlerRequest(ctx context.Context, outer *http.Request, meta requestMeta, target *url.URL, body []byte) *http.Request {
+func (b *bridge) fail(id uint32, code string) {
+	meta, _ := json.Marshal(responseFailure{code})
+	b.write(id, meta, nil)
+}
+
+// reply sends a long body in chunks, so that short replies can go in between.
+// Only the last frame has metadata.
+func (b *bridge) reply(id uint32, response responseMeta, body []byte) {
+	meta, err := json.Marshal(response)
+	if err != nil || len(meta) > maxMetaBytes {
+		b.fail(id, errInvalidResponse)
+		return
+	}
+	for len(body) > maxChunkBytes {
+		b.write(id, nil, body[:maxChunkBytes])
+		body = body[maxChunkBytes:]
+	}
+	b.write(id, meta, body)
+}
+
+// write sends one frame. It leaves the flush to the next writer if there is one,
+// so that replies that finish together share a system call. An error means that
+// the parent has gone, which readFrames notices as well.
+func (b *bridge) write(id uint32, meta, body []byte) {
+	var head [12]byte
+	binary.LittleEndian.PutUint32(head[0:], id)
+	binary.LittleEndian.PutUint32(head[4:], uint32(len(meta)))
+	binary.LittleEndian.PutUint32(head[8:], uint32(len(body)))
+	b.writers.Add(1)
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
+	b.out.Write(head[:])
+	b.out.Write(meta)
+	b.out.Write(body)
+	if b.writers.Add(-1) == 0 {
+		b.out.Flush()
+	}
+}
+
+// handlerRequest builds the request the user's handler sees.
+func handlerRequest(ctx context.Context, meta requestMeta, target *url.URL, body []byte) *http.Request {
 	req := (&http.Request{
 		Method:        meta.Method,
 		URL:           target,
 		RequestURI:    meta.URL,
-		Proto:         outer.Proto,
-		ProtoMajor:    outer.ProtoMajor,
-		ProtoMinor:    outer.ProtoMinor,
+		Proto:         "HTTP/1.1",
+		ProtoMajor:    1,
+		ProtoMinor:    1,
 		Header:        make(http.Header, len(meta.Headers)+1),
 		Body:          io.NopCloser(bytes.NewReader(body)),
 		ContentLength: int64(len(body)),
@@ -259,11 +354,6 @@ func invoke(h http.HandlerFunc, w http.ResponseWriter, r *http.Request, key stri
 	}()
 	h(w, r)
 	return true
-}
-
-func fail(w http.ResponseWriter, status int, code string) {
-	w.Header().Set(errorHeader, code)
-	w.WriteHeader(status)
 }
 
 var errTooLarge = errors.New("response exceeds maxResponseBytes")
@@ -326,7 +416,8 @@ func (r *recorder) close() {
 	r.mu.Unlock()
 }
 
-func (r *recorder) send(w http.ResponseWriter, key string) {
+// finish returns the response, or the code of what is wrong with it.
+func (r *recorder) finish(key string) (meta responseMeta, body []byte, code string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.closed = true
@@ -335,8 +426,7 @@ func (r *recorder) send(w http.ResponseWriter, key string) {
 	}
 	if r.overflow {
 		log.Printf("handler %q wrote more than maxResponseBytes (%d)", key, r.limit)
-		fail(w, http.StatusBadGateway, errResponseTooLarge)
-		return
+		return meta, nil, errResponseTooLarge
 	}
 	// A nil value is how net/http handlers suppress a header.
 	for name, values := range r.sent {
@@ -344,7 +434,7 @@ func (r *recorder) send(w http.ResponseWriter, key string) {
 			delete(r.sent, name)
 		}
 	}
-	body := r.body.Bytes()
+	body = r.body.Bytes()
 	if r.status >= 300 && r.status < 400 && r.sent.Get("Location") != "" &&
 		strings.HasPrefix(r.sent.Get("Content-Type"), "text/html") {
 		// http.Redirect adds a short HTML page that clients do not need.
@@ -354,18 +444,10 @@ func (r *recorder) send(w http.ResponseWriter, key string) {
 	if len(body) > 0 {
 		if err := checkBody(r.sent, body); err != nil {
 			log.Printf("handler %q returned an unsupported response: %v", key, err)
-			fail(w, http.StatusBadGateway, errInvalidResponse)
-			return
+			return meta, nil, errInvalidResponse
 		}
 	}
-	meta, err := json.Marshal(responseMeta{Status: r.status, Explicit: r.explicit, Headers: r.sent})
-	if err != nil {
-		fail(w, http.StatusBadGateway, errInvalidResponse)
-		return
-	}
-	w.Header().Set(metaHeader, base64.RawURLEncoding.EncodeToString(meta))
-	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Write(body)
+	return responseMeta{Status: r.status, Explicit: r.explicit, Headers: r.sent}, body, ""
 }
 
 // checkBody accepts JSON, and text/plain because that is what http.Error

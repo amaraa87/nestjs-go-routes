@@ -11,12 +11,12 @@
 │         controller method│ GoHandlerInter- │
 │                          │ ceptor          │
 └──────────────────────────┼─────────────────┘
-   stdin: start config,    │ HTTP on 127.0.0.1,
-   open while Node lives   │ pooled, with a
-   fd 3: ready + manifest  │ secret per process
+   stdin: start config,    │ fd 3: one socket pair,
+   open while Node lives   │ ready message, then
+                           │ frames of many calls
 ┌──────────────────────────▼─────────────────┐
-│ Go: one process, net/http                  │
-│ check secret → look up "GET reports/export"│
+│ Go: one process, one goroutine per call    │
+│ look up "GET reports/export"               │
 │ → your handler → validate → reply          │
 └────────────────────────────────────────────┘
 ```
@@ -38,45 +38,57 @@ Your Go module gets no new dependency, and no version to keep in step with the n
 `GoRoutesModule` does this in `onModuleInit`, which Nest finishes before it listens:
 
 1. Find every `@GoHandler()` and check that nothing on those routes would be skipped silently.
-2. Start the executable and write one line of JSON to its standard input: protocol version, a random
-   256-bit secret, and limits.
-3. Read one line of JSON from its file descriptor 3: protocol version, port, and the list of
-   handlers.
+2. Start the executable and write one line of JSON to its standard input: protocol version and
+   limits.
+3. Read one line of JSON from its file descriptor 3: protocol version and the list of handlers. From
+   then on, this socket carries frames.
 4. Check that each route has its handler. If not, startup fails.
 
 ## One call
 
-The Node side sends `POST /invoke`:
+Both sides send frames. All numbers are little-endian:
 
-| Part                  | Content                                                                         |
-| --------------------- | ------------------------------------------------------------------------------- |
-| `X-Bridge-Capability` | The secret. Go compares it in constant time before it looks at anything else    |
-| `X-Bridge-Meta`       | base64url JSON: handler ID, method, URL, parameters, headers, identity, timeout |
-| body                  | The JSON body of the client, or nothing                                         |
+| Bytes | Content                                           |
+| ----- | ------------------------------------------------- |
+| 4     | Call number, chosen by Node.js                    |
+| 4     | Length of the metadata. At most 1 MiB             |
+| 4     | Length of the body. At most 64 KiB in a reply     |
+| …     | Metadata: JSON                                    |
+| …     | Body: JSON from the client, or bytes from handler |
+
+| Direction | Metadata                                                        | Meaning                                             |
+| --------- | --------------------------------------------------------------- | --------------------------------------------------- |
+| To Go     | handler ID, method, URL, parameters, headers, identity, timeout | A call                                              |
+| To Go     | none                                                            | Cancel this call                                    |
+| To Node   | none                                                            | A part of the response body. More follows           |
+| To Node   | status, whether the handler set it, headers                     | The last or only part of the response               |
+| To Node   | `error`: a short code                                           | The call failed. Details go to standard error of Go |
 
 The handler ID comes from the decorator and never from the request. Go builds a new `http.Request`
-from the metadata, so bridge headers cannot leak into it. It buffers the response up to
-`maxResponseBytes`, validates it, and answers:
+from the metadata. It buffers the response up to `maxResponseBytes`, validates it, and sends it in
+parts, so that small replies can go in between. Frames that are ready at the same time share one
+system call, on both sides.
 
-| Part             | Content                                                                        |
-| ---------------- | ------------------------------------------------------------------------------ |
-| `X-Bridge-Meta`  | base64url JSON: status, whether the handler set it, headers                    |
-| `X-Bridge-Error` | Instead of the metadata if the call failed: a short code. Details go to stderr |
-| body             | The bytes that the handler wrote                                               |
+Each side checks the lengths in a frame before it sets memory aside. Go refuses a call that is too
+large and keeps going. If Node.js receives something that cannot be a frame, the running calls get
+502 and the process is replaced.
 
 Any incompatible change to this must increase the protocol version in both `src/protocol.ts` and
 `internal/bridge/server.go`.
 
 ## Cancellation and shutdown
 
-- The deadline and a client disconnect both destroy the loopback connection. `net/http` then cancels
-  `r.Context()`. A handler that ignores its context keeps running until it returns.
+- The deadline and a client disconnect both send a frame that cancels `r.Context()`. A handler that
+  ignores its context keeps running until it returns.
+- Both sides keep the deadline. If Go notices it first, it reports that, so that nobody takes the
+  empty response of a cancelled handler for an answer.
 - Go stops when its standard input closes. The operating system closes it if Node dies, even with
   `SIGKILL`, so no process is left behind.
 - Go ignores `SIGINT` and `SIGTERM`. Process managers often signal the whole group, and Node must be
   able to finish its requests first.
 - On `app.close()`, Nest first closes the HTTP server and waits for its requests. Then the module
-  closes Go's standard input, waits up to `shutdownGraceMs`, and kills the process if needed.
+  waits for the calls that are left, closes Go's standard input, and kills the process if it is still
+  there after `shutdownGraceMs`.
 
 ## Decisions
 
@@ -99,11 +111,17 @@ text.
 **The status is Nest's unless Go sets one.** Without a call to `WriteHeader`, `@HttpCode()` or the
 default 201 for POST applies.
 
-**Loopback HTTP.** It works the same on macOS and Linux, and cancellation comes with it. A Unix
-socket could be cheaper, but that has not been measured.
+**One inherited socket instead of loopback HTTP.** The first version sent HTTP requests to a port on
+127.0.0.1 and needed a secret, because other local processes could connect too. A socket pair has no
+address, so there is nothing to connect to and nothing to keep secret. It is also faster: a tiny
+route went from 35,000 to 60,000 requests per second, because most of the cost was the HTTP client of
+Node.js and one system call per request. The price is that we do framing and cancellation ourselves,
+and that calls share one stream: four clients that constantly moved 3 MB bodies raised the median of
+a small call from 0.7 to 1.1 ms, with the same p99.
 
 ## Trust
 
-The bridge protects against other local users and processes that can reach the port. It does not
-protect Node and Go from each other, or from someone who can read the memory of either. The Go
-process has the same user and, by default, the same environment variables as Node.
+Only the two processes hold an end of the socket. Go does not listen on a port, and programs that a
+handler starts do not inherit the socket. The bridge does not protect Node and Go from each other, or
+from someone who can control or read the memory of either. The Go process has the same user and, by
+default, the same environment variables as Node.

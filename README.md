@@ -36,7 +36,7 @@ func GET(w http.ResponseWriter, r *http.Request) {
 ```
 
 All handlers are compiled into one executable. Nest starts it once, keeps it running, and calls it
-over a private loopback connection. You deploy Node.js and that executable. Go itself is only needed
+over a private socket. You deploy Node.js and that executable. Go itself is only needed
 to build.
 
 > **Status: early.** The bridge is tested end to end, but it has no production mileage, the API may
@@ -224,7 +224,7 @@ for use in a readiness check.
 | `shutdownGraceMs`        | 5000           | How long running handlers may take at shutdown                    |
 | `maxRequestBytes`        | 1 MiB          | Express has its own limit too, 100 kB by default                  |
 | `maxResponseBytes`       | 4 MiB          |                                                                   |
-| `maxConnections`         | 128            | Concurrent calls to Go. Further calls wait                        |
+| `maxConcurrentCalls`     | 128            | Calls that run in Go at once. Further calls wait                  |
 | `identity`               | none           | What `@GoHandler()` routes tell Go about the caller. May be async |
 | `forwardRequestHeaders`  | `[]`           | More request headers for Go                                       |
 | `forwardResponseHeaders` | `[]`           | More response headers for clients, such as `Set-Cookie`           |
@@ -285,7 +285,7 @@ Postgres setting. Remove it from the URL before you give it to a Go driver.
 ## Not there yet
 
 Streaming, multipart and raw bodies, methods other than GET and POST, routes generated from folders,
-Fastify, Swagger types, and Unix sockets instead of loopback TCP.
+Fastify, and Swagger types.
 
 ## More
 

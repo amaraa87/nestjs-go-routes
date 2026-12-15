@@ -1,39 +1,92 @@
 package bridge
 
 import (
-	"encoding/base64"
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
 
-const capability = "0123456789abcdef0123456789abcdef"
+// response is what either kind of metadata decodes to.
+type response struct {
+	responseMeta
+	responseFailure
+}
 
-func call(t *testing.T, h http.HandlerFunc, meta requestMeta, body string) (*http.Response, responseMeta, string) {
+type client struct {
+	t    *testing.T
+	conn net.Conn
+}
+
+// dial serves handlers on one end of a pipe and returns the other.
+func dial(t *testing.T, handlers map[string]http.HandlerFunc, cfg startConfig) client {
 	t.Helper()
-	b := newBridge(map[string]http.HandlerFunc{"GET x": h, "POST x": h},
-		startConfig{Capability: capability, MaxRequestBytes: 10, MaxResponseBytes: 10})
-	raw, _ := json.Marshal(meta)
-	req := httptest.NewRequest("POST", invokePath, strings.NewReader(body))
-	req.Header.Set(capabilityHeader, capability)
-	req.Header.Set(metaHeader, base64.RawURLEncoding.EncodeToString(raw))
-	w := httptest.NewRecorder()
-	b.ServeHTTP(w, req)
-	res := w.Result()
-	var out responseMeta
-	if m, err := base64.RawURLEncoding.DecodeString(res.Header.Get(metaHeader)); err == nil && len(m) > 0 {
-		if err := json.Unmarshal(m, &out); err != nil {
-			t.Fatal(err)
-		}
+	here, there := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		newBridge(handlers, cfg, there).readFrames(there)
+		close(done)
+	}()
+	t.Cleanup(func() {
+		here.Close()
+		there.Close()
+		<-done
+	})
+	here.SetDeadline(time.Now().Add(5 * time.Second))
+	return client{t, here}
+}
+
+func (c client) send(id uint32, meta []byte, body string) {
+	c.t.Helper()
+	frame := binary.LittleEndian.AppendUint32(nil, id)
+	frame = binary.LittleEndian.AppendUint32(frame, uint32(len(meta)))
+	frame = binary.LittleEndian.AppendUint32(frame, uint32(len(body)))
+	if _, err := c.conn.Write(append(append(frame, meta...), body...)); err != nil {
+		c.t.Fatal(err)
 	}
-	text, _ := io.ReadAll(res.Body)
-	return res, out, string(text)
+}
+
+func (c client) frame() (id uint32, meta, body []byte) {
+	c.t.Helper()
+	var head [12]byte
+	if _, err := io.ReadFull(c.conn, head[:]); err != nil {
+		c.t.Fatal(err)
+	}
+	meta = make([]byte, binary.LittleEndian.Uint32(head[4:]))
+	body = make([]byte, binary.LittleEndian.Uint32(head[8:]))
+	io.ReadFull(c.conn, meta)
+	if _, err := io.ReadFull(c.conn, body); err != nil {
+		c.t.Fatal(err)
+	}
+	return binary.LittleEndian.Uint32(head[0:]), meta, body
+}
+
+func encode(meta requestMeta) []byte {
+	raw, _ := json.Marshal(meta)
+	return raw
+}
+
+func call(t *testing.T, h http.HandlerFunc, meta requestMeta, body string) (response, string) {
+	t.Helper()
+	c := dial(t, map[string]http.HandlerFunc{"GET x": h, "POST x": h},
+		startConfig{MaxRequestBytes: 10, MaxResponseBytes: 10})
+	c.send(7, encode(meta), body)
+	id, raw, text := c.frame()
+	var out response
+	if err := json.Unmarshal(raw, &out); err != nil || id != 7 {
+		t.Fatal(id, err)
+	}
+	return out, string(text)
 }
 
 func TestErrorsCarryACode(t *testing.T) {
@@ -53,6 +106,7 @@ func TestErrorsCarryACode(t *testing.T) {
 		"invalid json":   {func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, "{") }, requestMeta{ID: "x", Method: "GET", URL: "/"}, "", errInvalidResponse},
 		"invalid utf-8":  {func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, "\"\xff\"") }, requestMeta{ID: "x", Method: "GET", URL: "/"}, "", errInvalidResponse},
 		"large response": {func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, "01234567890") }, requestMeta{ID: "x", Method: "GET", URL: "/"}, "", errResponseTooLarge},
+		"deadline":       {func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }, requestMeta{ID: "x", Method: "GET", URL: "/", TimeoutMs: 1}, "", errTimeout},
 		"split overflow": {func(w http.ResponseWriter, _ *http.Request) {
 			fmt.Fprint(w, "012345")
 			fmt.Fprint(w, "012345")
@@ -60,8 +114,8 @@ func TestErrorsCarryACode(t *testing.T) {
 		}, requestMeta{ID: "x", Method: "GET", URL: "/"}, "", errResponseTooLarge},
 	} {
 		t.Run(name, func(t *testing.T) {
-			res, _, _ := call(t, tc.h, tc.meta, tc.body)
-			if got := res.Header.Get(errorHeader); got != tc.want {
+			res, _ := call(t, tc.h, tc.meta, tc.body)
+			if got := res.Error; got != tc.want {
 				t.Fatalf("got code %q, want %q", got, tc.want)
 			}
 		})
@@ -70,7 +124,7 @@ func TestErrorsCarryACode(t *testing.T) {
 
 func TestRecorderFollowsNetHTTP(t *testing.T) {
 	get := requestMeta{ID: "x", Method: "GET", URL: "/"}
-	_, meta, body := call(t, func(w http.ResponseWriter, r *http.Request) {
+	meta, body := call(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusEarlyHints)
 		w.Header().Set("A", "1")
 		w.WriteHeader(404)
@@ -82,7 +136,7 @@ func TestRecorderFollowsNetHTTP(t *testing.T) {
 		t.Fatalf("got %+v %q", meta, body)
 	}
 
-	_, meta, body = call(t, func(w http.ResponseWriter, r *http.Request) {
+	meta, body = call(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(204)
 		if _, err := w.Write([]byte("x")); err != http.ErrBodyNotAllowed {
 			t.Errorf("got %v", err)
@@ -92,7 +146,7 @@ func TestRecorderFollowsNetHTTP(t *testing.T) {
 		t.Fatalf("got %+v %q", meta, body)
 	}
 
-	_, meta, _ = call(t, func(http.ResponseWriter, *http.Request) {}, get, "")
+	meta, _ = call(t, func(http.ResponseWriter, *http.Request) {}, get, "")
 	if meta.Status != 200 || meta.Explicit {
 		t.Fatalf("got %+v", meta)
 	}
@@ -111,20 +165,107 @@ func TestWriteAfterReturn(t *testing.T) {
 	}
 }
 
+func TestMalformedMetadata(t *testing.T) {
+	c := dial(t, nil, startConfig{MaxRequestBytes: 10})
+	c.send(1, []byte("{"), "")
+	if _, meta, _ := c.frame(); !strings.Contains(string(meta), errBadRequest) {
+		t.Fatalf("got %s", meta)
+	}
+	// The frames after one that was refused are still read correctly.
+	c.send(2, make([]byte, maxMetaBytes+1), "body")
+	c.send(3, encode(requestMeta{ID: "y", Method: "GET", URL: "/"}), "")
+	got := map[uint32]string{}
+	for range 2 {
+		id, meta, _ := c.frame()
+		got[id] = string(meta)
+	}
+	if !strings.Contains(got[2], errRequestTooLarge) || !strings.Contains(got[3], errNoHandler) {
+		t.Fatalf("got %v", got)
+	}
+}
+
+func TestCancelEndsOnlyThatCall(t *testing.T) {
+	started, ended := make(chan string, 2), make(chan string, 2)
+	c := dial(t, map[string]http.HandlerFunc{"GET x": func(_ http.ResponseWriter, r *http.Request) {
+		started <- r.URL.Path
+		<-r.Context().Done()
+		ended <- r.URL.Path + " " + r.Context().Err().Error()
+	}}, startConfig{})
+	go io.Copy(io.Discard, c.conn)
+	c.send(1, encode(requestMeta{ID: "x", Method: "GET", URL: "/1"}), "")
+	c.send(2, encode(requestMeta{ID: "x", Method: "GET", URL: "/2"}), "")
+	<-started
+	<-started
+	c.send(9, nil, "") // unknown
+	c.send(2, nil, "")
+	if got := <-ended; got != "/2 "+context.Canceled.Error() {
+		t.Fatalf("got %q", got)
+	}
+	select {
+	case got := <-ended:
+		t.Fatalf("%q ended too", got)
+	case <-time.After(50 * time.Millisecond):
+	}
+	c.conn.Close()
+	if got := <-ended; got != "/1 "+context.Canceled.Error() {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestLongRepliesAreSplit(t *testing.T) {
+	long := `"` + strings.Repeat("x", 3*maxChunkBytes) + `"`
+	c := dial(t, map[string]http.HandlerFunc{
+		"GET long":  func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, long) },
+		"GET short": func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "1") },
+	}, startConfig{MaxResponseBytes: len(long)})
+	c.send(1, encode(requestMeta{ID: "long", Method: "GET", URL: "/"}), "")
+	// A pipe has no buffer, so the long reply is still being written here.
+	id, meta, body := c.frame()
+	if id != 1 || len(meta) != 0 || len(body) != maxChunkBytes {
+		t.Fatalf("got call %d, %d and %d bytes", id, len(meta), len(body))
+	}
+	got := bytes.NewBuffer(body)
+	c.send(2, encode(requestMeta{ID: "short", Method: "GET", URL: "/"}), "")
+	for done := 0; done < 2; {
+		id, meta, body := c.frame()
+		if len(body) > maxChunkBytes {
+			t.Fatalf("a frame of %d bytes", len(body))
+		}
+		if id == 1 {
+			got.Write(body)
+		}
+		if len(meta) > 0 {
+			done++
+		}
+	}
+	if got.String() != long {
+		t.Fatal("the body changed")
+	}
+}
+
 func TestRunReportsReadyAndStopsWithStdin(t *testing.T) {
-	readyR, readyW, _ := os.Pipe()
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, child := os.NewFile(uintptr(fds[0]), "parent"), os.NewFile(uintptr(fds[1]), "child")
+	defer parent.Close()
 	stdinR, stdinW, _ := os.Pipe()
 	result := make(chan error, 1)
 	h := func(http.ResponseWriter, *http.Request) {}
 	go func() {
-		result <- run(map[string]http.HandlerFunc{"POST b": h, "GET a": h}, stdinR, readyW)
+		result <- run(map[string]http.HandlerFunc{"POST b": h, "GET a": h}, stdinR, child)
 	}()
-	fmt.Fprintf(stdinW, `{"protocol":%d,"capability":%q,"maxRequestBytes":1,"maxResponseBytes":1,"shutdownGraceMs":100}`+"\n", protocolVersion, capability)
-	var msg readyMessage
-	if err := json.NewDecoder(readyR).Decode(&msg); err != nil {
+	fmt.Fprintf(stdinW, `{"protocol":%d,"maxRequestBytes":1,"maxResponseBytes":1,"shutdownGraceMs":100}`+"\n", protocolVersion)
+	line, err := bufio.NewReader(parent).ReadBytes('\n')
+	if err != nil {
 		t.Fatal(err)
 	}
-	if msg.Port == 0 || strings.Join(msg.Handlers, ",") != "GET a,POST b" {
+	var msg readyMessage
+	if err := json.Unmarshal(line, &msg); err != nil {
+		t.Fatal(err)
+	}
+	if msg.Protocol != protocolVersion || strings.Join(msg.Handlers, ",") != "GET a,POST b" {
 		t.Fatalf("got %+v", msg)
 	}
 	stdinW.Close()
@@ -135,5 +276,12 @@ func TestRunReportsReadyAndStopsWithStdin(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("did not stop")
+	}
+}
+
+func TestRunNeedsASocket(t *testing.T) {
+	r, _, _ := os.Pipe()
+	if err := run(nil, strings.NewReader(""), r); err == nil || !strings.Contains(err.Error(), "cannot be run by hand") {
+		t.Fatalf("got %v", err)
 	}
 }

@@ -5,16 +5,11 @@ import {
   PayloadTooLargeException,
 } from '@nestjs/common';
 import { validateHeaderValue } from 'node:http';
-import {
-  GoBadResponseException,
-  GoCallAbortedException,
-  GoTimeoutException,
-  GoUnavailableException,
-} from './errors.js';
-import { ResponseTooLargeError, type GoProcess, type RawResponse } from './go-process.js';
+import { GoBadResponseException, GoTimeoutException, GoUnavailableException } from './errors.js';
+import type { RawResponse } from './go-process.js';
 import { assertHandlerId, handlerKey, type GoMethod } from './handler-id.js';
 import { assertForwardable, positive, type ResolvedOptions } from './options.js';
-import { ERROR_HEADER, decodeResponseMeta } from './protocol.js';
+import { decodeResponseMeta } from './protocol.js';
 import type { Supervisor } from './supervisor.js';
 
 export interface GoInvocation {
@@ -104,29 +99,9 @@ export class GoClient {
     if (body.length > this.options.maxRequestBytes) throw new PayloadTooLargeException();
 
     const timeoutMs = positive('timeoutMs', call.timeoutMs, this.options.timeoutMs);
-    const raw = await this.send(process, call, headers, body, timeoutMs);
-    return this.decode(raw, key);
-  }
-
-  private async send(
-    process: GoProcess,
-    call: GoInvocation,
-    headers: Record<string, string[]>,
-    body: Buffer,
-    timeoutMs: number,
-  ): Promise<RawResponse> {
-    // One controller stays armed until the whole body has arrived.
-    const controller = new AbortController();
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, timeoutMs);
-    const onAbort = () => controller.abort();
-    call.signal?.addEventListener('abort', onAbort, { once: true });
-    if (call.signal?.aborted) controller.abort();
+    let raw: RawResponse;
     try {
-      return await process.send(
+      raw = await process.send(
         {
           id: call.handler,
           method: call.method,
@@ -137,29 +112,27 @@ export class GoClient {
           timeoutMs,
         },
         body,
-        controller.signal,
+        call.signal,
       );
     } catch (err) {
-      if (timedOut) throw new GoTimeoutException();
-      if (controller.signal.aborted) throw new GoCallAbortedException();
-      const { code = '', message } = err as NodeJS.ErrnoException;
-      this.logger.error(`Call to Go handler "${call.handler}" failed: ${code || message}`);
-      // HPE_* are parse errors: something answered, but not in valid HTTP.
-      if (err instanceof ResponseTooLargeError || code.startsWith('HPE_')) {
-        throw new GoBadResponseException();
+      if (err instanceof GoUnavailableException || err instanceof GoBadResponseException) {
+        this.logger.error(`Call to Go handler "${key}" failed: ${err.message}`);
       }
-      throw new GoUnavailableException();
-    } finally {
-      clearTimeout(timer);
-      call.signal?.removeEventListener('abort', onAbort);
+      throw err;
     }
+    return this.decode(raw, key);
   }
 
   private decode(raw: RawResponse, key: string): GoResponse {
-    const failure = raw.headers[ERROR_HEADER];
-    if (failure !== undefined) {
-      this.logger.error(`Go handler "${key}" failed: ${String(failure)}`);
-      switch (failure) {
+    const meta = decodeResponseMeta(raw.meta);
+    if (!meta) {
+      this.logger.error(`Go handler "${key}" sent a malformed bridge response`);
+      throw new GoBadResponseException();
+    }
+    if ('error' in meta) {
+      if (meta.error === 'timeout') throw new GoTimeoutException();
+      this.logger.error(`Go handler "${key}" failed: ${meta.error}`);
+      switch (meta.error) {
         case 'panic':
           throw new InternalServerErrorException();
         case 'bad_request':
@@ -169,11 +142,6 @@ export class GoClient {
         default:
           throw new GoBadResponseException();
       }
-    }
-    const meta = raw.status === 200 ? decodeResponseMeta(raw.headers['x-bridge-meta']) : undefined;
-    if (!meta) {
-      this.logger.error(`Go handler "${key}" sent a malformed bridge response`);
-      throw new GoBadResponseException();
     }
     const headers: Record<string, string[]> = {};
     for (const [name, values] of Object.entries(meta.headers)) {

@@ -2,17 +2,12 @@
  * The Node.js half of the wire contract in docs/architecture.md. Keep in step
  * with internal/bridge/server.go.
  */
-export const PROTOCOL_VERSION = 1;
-export const INVOKE_PATH = '/invoke';
-export const CAPABILITY_HEADER = 'x-bridge-capability';
-export const META_HEADER = 'x-bridge-meta';
-export const ERROR_HEADER = 'x-bridge-error';
+export const PROTOCOL_VERSION = 2;
 /** Set on the request a Go handler sees, from `GoRoutesOptions.identity`. */
 export const IDENTITY_HEADER = 'x-nest-identity';
 
 export interface StartConfig {
   protocol: number;
-  capability: string;
   maxRequestBytes: number;
   maxResponseBytes: number;
   shutdownGraceMs: number;
@@ -20,7 +15,6 @@ export interface StartConfig {
 
 export interface ReadyMessage {
   protocol: number;
-  port: number;
   handlers: string[];
 }
 
@@ -41,14 +35,77 @@ export interface ResponseMeta {
   headers: Record<string, string[]>;
 }
 
-export const encodeMeta = (meta: RequestMeta): string =>
-  Buffer.from(JSON.stringify(meta)).toString('base64url');
+/** A code from server.go, sent instead of a response. */
+export interface ResponseFailure {
+  error: string;
+}
 
-/** Returns undefined for anything that is not a well-formed ResponseMeta. */
-export function decodeResponseMeta(value: unknown): ResponseMeta | undefined {
-  if (typeof value !== 'string') return undefined;
+// A frame is a header of three little-endian uint32 (call number, length of the
+// metadata, length of the body), then the metadata as JSON, then the body.
+const HEADER_BYTES = 12;
+const MAX_META_BYTES = 1024 * 1024;
+/** Go splits a longer body over several frames. */
+const MAX_CHUNK_BYTES = 64 * 1024;
+
+/** Encodes a frame up to its body. A frame without metadata cancels the call. */
+export function encodeFrame(call: number, meta: string, bodyLength: number): Buffer {
+  const metaLength = Buffer.byteLength(meta);
+  if (metaLength > MAX_META_BYTES) {
+    throw new Error('The URL, headers and identity of a Go call are too large.');
+  }
+  const frame = Buffer.allocUnsafe(HEADER_BYTES + metaLength);
+  frame.writeUInt32LE(call, 0);
+  frame.writeUInt32LE(metaLength, 4);
+  frame.writeUInt32LE(bodyLength, 8);
+  frame.write(meta, HEADER_BYTES);
+  return frame;
+}
+
+/** Cuts the byte stream from Go into frames. */
+export class FrameReader {
+  private chunks: Buffer[] = [];
+  private size = 0;
+  private needed = HEADER_BYTES;
+
+  /** @param onFrame gets an empty `meta` if more of the body follows */
+  constructor(private readonly onFrame: (call: number, meta: Buffer, body: Buffer) => void) {}
+
+  /** Throws if the bytes cannot be frames. Nothing after that can be trusted. */
+  push(chunk: Buffer): void {
+    this.chunks.push(chunk);
+    this.size += chunk.length;
+    // Join the chunks once per frame, not once per chunk.
+    if (this.size < this.needed) return;
+    const data = this.chunks.length === 1 ? chunk : Buffer.concat(this.chunks, this.size);
+    let at = 0;
+    this.needed = HEADER_BYTES;
+    while (data.length - at >= HEADER_BYTES) {
+      const metaLength = data.readUInt32LE(at + 4);
+      const bodyLength = data.readUInt32LE(at + 8);
+      if (metaLength > MAX_META_BYTES || bodyLength > MAX_CHUNK_BYTES) {
+        throw new Error('Go process sent an invalid frame.');
+      }
+      const meta = at + HEADER_BYTES;
+      const body = meta + metaLength;
+      const end = body + bodyLength;
+      if (data.length < end) {
+        this.needed = end - at;
+        break;
+      }
+      this.onFrame(data.readUInt32LE(at), data.subarray(meta, body), data.subarray(body, end));
+      at = end;
+    }
+    const rest = data.subarray(at);
+    this.chunks = rest.length > 0 ? [rest] : [];
+    this.size = rest.length;
+  }
+}
+
+/** Returns undefined for anything that is not well-formed. */
+export function decodeResponseMeta(json: Buffer): ResponseMeta | ResponseFailure | undefined {
   try {
-    const meta = JSON.parse(Buffer.from(value, 'base64url').toString('utf8')) as ResponseMeta;
+    const meta = JSON.parse(json.toString('utf8')) as ResponseMeta | ResponseFailure;
+    if ('error' in meta) return typeof meta.error === 'string' ? meta : undefined;
     const valid =
       Number.isInteger(meta.status) &&
       meta.status >= 200 &&
@@ -71,9 +128,6 @@ export function parseReady(line: string): ReadyMessage | undefined {
     const msg = JSON.parse(line) as ReadyMessage;
     const valid =
       Number.isInteger(msg.protocol) &&
-      Number.isInteger(msg.port) &&
-      msg.port > 0 &&
-      msg.port < 65536 &&
       Array.isArray(msg.handlers) &&
       msg.handlers.every((h) => typeof h === 'string');
     return valid ? msg : undefined;

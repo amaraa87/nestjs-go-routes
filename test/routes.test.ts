@@ -19,7 +19,7 @@ import {
 import { APP_GUARD } from '@nestjs/core';
 import { tap } from 'rxjs';
 import { GoHandler } from '../src/index.js';
-import { call, logs, postJson, startApp, type TestApp } from './support.js';
+import { call, postJson, startApp, type TestApp } from './support.js';
 
 const trace: string[] = [];
 const unbound = (): never => {
@@ -407,7 +407,6 @@ describe('routes', () => {
     const { json } = await call(t.port, '/echo', {
       headers: {
         'x-bridge-meta': meta,
-        'x-bridge-capability': 'guess',
         'x-nest-identity': '{"id":1}',
         authorization: 'Bearer secret',
         cookie: 'session=secret',
@@ -422,36 +421,10 @@ describe('routes', () => {
     });
   });
 
-  it('keeps the capability out of environment, arguments, handler requests and logs', async () => {
-    const { status, text, json } = await call(t.port, '/env');
-    assert.equal(status, 200);
-    assert.ok(json.env.length > 0 && json.args.length > 0);
-    const client = (t.app as any).get((await import('../src/index.js')).GoClient, {
-      strict: false,
-    });
-    const capability: string = client.supervisor.current.capability;
-    assert.equal(capability.length, 43);
-    assert.ok(!text.includes(capability));
-    assert.ok(!logs.join('\n').includes(capability));
-  });
-
-  it('refuses loopback calls without the capability', async () => {
-    const { GoClient } = await import('../src/index.js');
-    const port = (t.app as any).get(GoClient, { strict: false }).supervisor.current.port;
-    const meta = Buffer.from(
-      JSON.stringify({ id: 'count', method: 'GET', url: '/', params: {}, headers: {} }),
-    ).toString('base64url');
-    const first = (await call(t.port, '/guarded/go')).json.calls;
-    for (const capability of [undefined, '', 'wrong', 'A'.repeat(43)]) {
-      const res = await call(port, '/invoke', {
-        method: 'POST',
-        headers: {
-          'x-bridge-meta': meta,
-          ...(capability === undefined ? {} : { 'x-bridge-capability': capability }),
-        },
-      });
-      assert.equal(res.status, 401);
-    }
-    assert.equal((await call(t.port, '/guarded/go')).json.calls, first + 1);
+  it('gives no other process a way to call Go', async () => {
+    const { json } = await call(t.port, '/env');
+    assert.equal(json.listening, 0);
+    // Programs that a handler starts do not get the socket to Node.js either.
+    assert.equal(json.inherited, 0);
   });
 });

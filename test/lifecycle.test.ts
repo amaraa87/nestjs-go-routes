@@ -58,6 +58,63 @@ describe('lifecycle', () => {
     }
   });
 
+  it('runs at most maxConcurrentCalls at once, and drops a waiting call that is cancelled', async () => {
+    const t = await startApp({ controllers }, { maxConcurrentCalls: 2 });
+    try {
+      const go = t.app.get(GoClient, { strict: false });
+      const slow = (ms: number, signal?: AbortSignal) =>
+        go.invoke({ handler: 'slow', method: 'GET', url: `/slow?ms=${ms}`, signal });
+      const stop = new AbortController();
+      const running = [slow(300), slow(300)];
+      const cancelled = slow(0, stop.signal);
+      const waiting = [slow(0), slow(0), slow(0)];
+      stop.abort();
+      await assert.rejects(cancelled, { status: 499 });
+      assert.ok((await Promise.race([...running, ...waiting].map((p, i) => p.then(() => i)))) < 2);
+      await Promise.all([...running, ...waiting]);
+      const stats = await go.invoke({ handler: 'slow', method: 'POST' });
+      assert.deepEqual(stats.json(), { started: 5, cancelled: 0 });
+    } finally {
+      await t.close();
+    }
+  });
+
+  it('counts waiting towards the deadline', async () => {
+    const t = await startApp({ controllers }, { maxConcurrentCalls: 1 });
+    try {
+      const go = t.app.get(GoClient, { strict: false });
+      const running = go.invoke({ handler: 'slow', method: 'GET', url: '/slow?ms=400' });
+      await assert.rejects(go.invoke({ handler: 'count', method: 'GET', timeoutMs: 50 }), {
+        status: 504,
+      });
+      assert.equal((await running).status, 200);
+      assert.equal((await go.invoke({ handler: 'count', method: 'GET' })).json<any>().calls, 1);
+    } finally {
+      await t.close();
+    }
+  });
+
+  it('answers 502 and starts over when Go sends bytes that are not frames', async () => {
+    const binary = script(
+      [
+        `echo '{"protocol":${PROTOCOL_VERSION},"handlers":["GET count"]}' >&3`,
+        'head -c 1 <&3 >/dev/null',
+        `printf '\\377\\377\\377\\377\\377\\377\\377\\377\\377\\377\\377\\377' >&3`,
+        'exec sleep 600',
+      ].join('\n'),
+    );
+    const t = await startApp({}, { binary, shutdownGraceMs: 50, restart: { initialDelayMs: 10 } });
+    try {
+      const go = t.app.get(GoClient, { strict: false });
+      const pid = (go as any).supervisor.current.pid;
+      await assert.rejects(go.invoke({ handler: 'count', method: 'GET' }), { status: 502 });
+      await until(() => !isAlive(pid), 'the process is gone');
+      await until(() => go.isReady(), 'another process is up');
+    } finally {
+      await t.close();
+    }
+  });
+
   it('answers 503 after a crash, then restarts with backoff', async () => {
     const t = await startApp({ controllers }, { restart: { initialDelayMs: 300 } });
     try {
@@ -112,7 +169,7 @@ describe('lifecycle', () => {
   it('kills a process that does not stop within the grace period', async () => {
     // Reports ready, then ignores its stdin closing.
     const binary = script(
-      `echo '{"protocol":${PROTOCOL_VERSION},"port":1,"handlers":[]}' >&3; exec sleep 600`,
+      `echo '{"protocol":${PROTOCOL_VERSION},"handlers":[]}' >&3; exec sleep 600`,
     );
     const t = await startApp({}, { binary, shutdownGraceMs: 50 });
     const pid = (t.app.get(GoClient, { strict: false }) as any).supervisor.current.pid;
@@ -180,7 +237,7 @@ describe('startup failures', () => {
     fails({ binary: script('echo nonsense >&3; exec sleep 60') }, /invalid readiness/));
   it('reports another protocol version', () =>
     fails(
-      { binary: script(`echo '{"protocol":99,"port":1,"handlers":[]}' >&3; exec sleep 60`) },
+      { binary: script(`echo '{"protocol":99,"handlers":[]}' >&3; exec sleep 60`) },
       /speaks protocol 99/,
     ));
 });
@@ -243,6 +300,35 @@ describe('GoClient', () => {
     }
   });
 
+  it('carries large bodies both ways while small calls pass', async () => {
+    const t = await startApp({}, { maxRequestBytes: 4_000_000, maxResponseBytes: 9_000_000 });
+    try {
+      const go = t.app.get(GoClient, { strict: false });
+      const text = 'дуу'.repeat(500_000);
+      const echo = async (body: string) =>
+        JSON.parse((await go.invoke({ handler: 'echo', method: 'POST', body })).json<any>().body);
+      const sizes = Array.from({ length: 50 }, (_, i) => `${i}`.repeat(i * 100));
+      const [large, ...small] = await Promise.all([echo(text), ...sizes.map(echo)]);
+      assert.ok(large === text);
+      assert.deepEqual(small, sizes);
+    } finally {
+      await t.close();
+    }
+  });
+
+  it('blames the caller, not Go, for metadata that cannot be sent', async () => {
+    const t = await startApp({});
+    try {
+      const go = t.app.get(GoClient, { strict: false });
+      const send = (identity: unknown) => go.invoke({ handler: 'echo', method: 'GET', identity });
+      await assert.rejects(send(1n), TypeError);
+      await assert.rejects(send('x'.repeat(2 ** 20)), /too large/);
+      assert.equal((await send('ok')).status, 200);
+    } finally {
+      await t.close();
+    }
+  });
+
   it('rejects unknown handlers and reserved headers before it calls Go', async () => {
     const t = await startApp({});
     try {
@@ -252,7 +338,7 @@ describe('GoClient', () => {
         await assert.rejects(go.invoke({ handler: 'echo', method: 'GET', timeoutMs }), /timeoutMs/);
       }
       await assert.rejects(go.invoke({ handler: '../x', method: 'GET' }), /Invalid Go handler ID/);
-      for (const name of ['X-Nest-Identity', 'x-bridge-capability', 'Connection']) {
+      for (const name of ['X-Nest-Identity', 'Transfer-Encoding', 'Connection']) {
         await assert.rejects(
           go.invoke({ handler: 'echo', method: 'GET', headers: { [name]: 'x' } }),
           /cannot be forwarded/,

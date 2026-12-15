@@ -1,7 +1,7 @@
 import type { ExecutionContext, InjectionToken, ModuleMetadata } from '@nestjs/common';
 import { validateHeaderName } from 'node:http';
 import { resolve } from 'node:path';
-import { CAPABILITY_HEADER, ERROR_HEADER, IDENTITY_HEADER, META_HEADER } from './protocol.js';
+import { IDENTITY_HEADER } from './protocol.js';
 
 export const GO_ROUTES_OPTIONS = Symbol('GO_ROUTES_OPTIONS');
 
@@ -18,8 +18,8 @@ export interface GoRoutesOptions {
   maxRequestBytes?: number;
   /** Larger Go responses are rejected with 502. Default 4 MiB. */
   maxResponseBytes?: number;
-  /** Connections, and so concurrent calls, to the Go process. Further calls queue. Default 128. */
-  maxConnections?: number;
+  /** Calls that Go runs at the same time. Further calls wait their turn. Default 128. */
+  maxConcurrentCalls?: number;
   /**
    * Send the bytes the client sent instead of serializing the body that Nest
    * parsed. It keeps integers above 2^53 intact, but changes that middleware
@@ -58,7 +58,7 @@ export interface ResolvedOptions {
   shutdownGraceMs: number;
   maxRequestBytes: number;
   maxResponseBytes: number;
-  maxConnections: number;
+  maxConcurrentCalls: number;
   forwardRawBody: boolean;
   requestHeaders: readonly string[];
   responseHeaders: ReadonlySet<string>;
@@ -105,9 +105,6 @@ const NEVER_FORWARDED = new Set([
   'trailer',
   'transfer-encoding',
   'upgrade',
-  CAPABILITY_HEADER,
-  META_HEADER,
-  ERROR_HEADER,
   IDENTITY_HEADER,
 ]);
 
@@ -146,7 +143,7 @@ export function resolveOptions(options: GoRoutesOptions): ResolvedOptions {
     shutdownGraceMs: positive('shutdownGraceMs', options.shutdownGraceMs, 5_000),
     maxRequestBytes: positive('maxRequestBytes', options.maxRequestBytes, 1024 * 1024),
     maxResponseBytes: positive('maxResponseBytes', options.maxResponseBytes, 4 * 1024 * 1024),
-    maxConnections: positive('maxConnections', options.maxConnections, 128),
+    maxConcurrentCalls: positive('maxConcurrentCalls', options.maxConcurrentCalls, 128),
     forwardRawBody: options.forwardRawBody ?? false,
     requestHeaders: headerList(DEFAULT_REQUEST_HEADERS, options.forwardRequestHeaders),
     responseHeaders: new Set(headerList(DEFAULT_RESPONSE_HEADERS, options.forwardResponseHeaders)),
