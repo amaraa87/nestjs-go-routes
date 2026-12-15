@@ -174,10 +174,10 @@ create the application with `{ rawBody: true }`.
 
 **Do not authorize on a body that Go reads again.** `encoding/json` ignores the case of field names
 and the last one wins. For `{"accountId":1,"ACCOUNTID":2}` a guard sees account 1 in
-`req.body.accountId`, and a Go struct gets account 2. Pass what the guard approved in `identity`, or
-call `GoClient` with a body that you build from named fields, such as
-`{ accountId: dto.accountId }`. Validating a DTO is not enough by itself: unless you set
-`whitelist: true`, `ValidationPipe` keeps properties that it does not know.
+`req.body.accountId`, and a Go struct gets account 2. This happens at any depth, and
+validating a DTO does not prevent it by default. Let Go take everything that decides access from
+`X-Nest-Identity`, and treat the body as untrusted input. If you call `GoClient` yourself, build its
+`body` from single values such as `{ accountId: dto.accountId }`, not from whole objects.
 
 ## What Nest still does
 
