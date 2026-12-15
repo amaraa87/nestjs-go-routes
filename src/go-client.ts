@@ -1,11 +1,17 @@
 import {
   BadRequestException,
+  HttpException,
   InternalServerErrorException,
   Logger,
   PayloadTooLargeException,
 } from '@nestjs/common';
 import { validateHeaderValue } from 'node:http';
-import { GoBadResponseException, GoTimeoutException, GoUnavailableException } from './errors.js';
+import {
+  GoBadResponseException,
+  GoCallAbortedException,
+  GoTimeoutException,
+  GoUnavailableException,
+} from './errors.js';
 import type { RawResponse } from './go-process.js';
 import { assertHandlerId, handlerKey, type GoMethod } from './handler-id.js';
 import { assertForwardable, positive, type ResolvedOptions } from './options.js';
@@ -63,9 +69,12 @@ export class GoClient {
     private readonly supervisor: Supervisor,
   ) {}
 
-  /** Whether a Go process is up. Use it in a readiness check. */
+  /**
+   * Whether a Go process is up and can take calls. Use it in a readiness check.
+   * It is false while handlers that ran past their deadline take every place.
+   */
   isReady(): boolean {
-    return this.supervisor.current !== undefined;
+    return this.supervisor.current?.stuck === false;
   }
 
   /**
@@ -112,13 +121,14 @@ export class GoClient {
           params: call.params ?? {},
           headers,
           identity: call.identity ?? null,
-          timeoutMs,
         },
         body,
+        timeoutMs,
         call.signal,
       );
     } catch (err) {
-      if (err instanceof GoUnavailableException || err instanceof GoBadResponseException) {
+      // A client that went away and metadata that cannot be sent are no failure of Go.
+      if (err instanceof HttpException && !(err instanceof GoCallAbortedException)) {
         this.logger.error(`Call to Go handler "${key}" failed: ${err.message}`);
       }
       throw err;
@@ -133,9 +143,10 @@ export class GoClient {
       throw new GoBadResponseException();
     }
     if ('error' in meta) {
-      if (meta.error === 'timeout') throw new GoTimeoutException();
       this.logger.error(`Go handler "${key}" failed: ${meta.error}`);
       switch (meta.error) {
+        case 'timeout':
+          throw new GoTimeoutException();
         case 'panic':
           throw new InternalServerErrorException();
         case 'bad_request':

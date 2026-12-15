@@ -367,7 +367,8 @@ func invoke(h http.HandlerFunc, w http.ResponseWriter, r *http.Request, key stri
 	defer func() {
 		if p := recover(); p != nil {
 			log.Printf("handler %q panicked: %v\n%s", key, p, debug.Stack())
-			ok = false
+		} else if !ok {
+			log.Printf("handler %q ended its goroutine without returning", key)
 		}
 	}()
 	h(w, r)

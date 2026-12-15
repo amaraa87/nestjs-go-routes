@@ -12,7 +12,9 @@ import { MAX_DELAY_MS, type ResolvedOptions } from './options.js';
 import {
   FrameReader,
   PROTOCOL_VERSION,
-  encodeFrame,
+  encodeCall,
+  encodeCancel,
+  encodeMeta,
   parseReady,
   type ReadyMessage,
   type RequestMeta,
@@ -20,6 +22,8 @@ import {
 } from './protocol.js';
 
 const MAX_READY_BYTES = 1024 * 1024;
+/** More than a handler that respects its context needs to return. */
+const STUCK_AFTER_MS = 250;
 
 export interface RawResponse {
   /** A ResponseMeta as JSON. */
@@ -38,15 +42,27 @@ interface PendingCall {
   size: number;
 }
 
+interface QueuedCall {
+  meta: string;
+  body: Buffer;
+  /** On the clock of `performance.now()`. */
+  deadline: number;
+}
+
 /** One running Go executable and the socket to it. */
 export class GoProcess {
+  /** Whether handlers that ignore their cancellation have taken every place. */
+  stuck = false;
+  private stuckTimer?: NodeJS.Timeout;
   private readonly logger = new Logger('GoRoutes');
   readonly handlers: ReadonlySet<string>;
   private readonly calls = new Map<number, PendingCall>();
   /** Calls that Go has not finished, including those that were given up here. */
   private readonly running = new Set<number>();
-  /** Frames of calls above `maxConcurrentCalls`, oldest first. */
-  private readonly queue = new Map<number, Buffer[]>();
+  /** How many of them were given up. */
+  private abandoned = 0;
+  /** Calls that wait for a place, oldest first. */
+  private readonly queue = new Map<number, QueuedCall>();
   private lastCall = 0;
   private unsent: Buffer[] = [];
   private onIdle?: () => void;
@@ -76,7 +92,10 @@ export class GoProcess {
     );
     socket.on('close', () => this.rejectAll(() => new GoUnavailableException()));
     // Do not rely on end-of-file: a program that Go started could hold the other end.
-    void exited.then(() => socket.destroy());
+    void exited.then(() => {
+      clearTimeout(this.stuckTimer);
+      socket.destroy();
+    });
   }
 
   get pid(): number | undefined {
@@ -131,20 +150,25 @@ export class GoProcess {
 
   /**
    * Sends one call. Never retries, because the handler may have side effects.
-   * Rejects with an exception from errors.ts, or with a plain error if `meta`
+   * Rejects with an exception from errors.ts, or with a plain error if `request`
    * cannot be serialized or is too large.
    */
-  async send(meta: RequestMeta, body: Buffer, signal?: AbortSignal): Promise<RawResponse> {
+  async send(
+    request: RequestMeta,
+    body: Buffer,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<RawResponse> {
     const call = this.nextCall();
-    const frame = [encodeFrame(call, JSON.stringify(meta), body.length), body];
+    const meta = encodeMeta(request);
     if (signal?.aborted) throw new GoCallAbortedException();
     if (this.socket.destroyed) throw new GoUnavailableException();
     return new Promise((resolve, reject) => {
       const onAbort = () => this.cancel(call, new GoCallAbortedException());
       signal?.addEventListener('abort', onAbort, { once: true });
-      const timer = setTimeout(() => this.cancel(call, new GoTimeoutException()), meta.timeoutMs);
+      const timer = setTimeout(() => this.cancel(call, new GoTimeoutException()), timeoutMs);
       this.calls.set(call, { resolve, reject, timer, signal, onAbort, chunks: [], size: 0 });
-      this.queue.set(call, frame);
+      this.queue.set(call, { meta, body, deadline: performance.now() + timeoutMs });
       this.sendQueued();
     });
   }
@@ -171,16 +195,17 @@ export class GoProcess {
 
   /** A handler that ignores its cancellation keeps its place until it returns. */
   private sendQueued(): void {
-    for (const [call, frame] of this.queue) {
+    for (const [call, { meta, body, deadline }] of this.queue) {
       if (this.running.size >= this.options.maxConcurrentCalls) return;
       this.queue.delete(call);
       this.running.add(call);
-      this.write(frame);
+      const timeoutMs = Math.max(1, Math.ceil(deadline - performance.now()));
+      this.write(encodeCall(call, meta, timeoutMs, body.length), body);
     }
   }
 
   /** Collects what one turn of the event loop sends into one system call. */
-  private write(frame: Buffer[]): void {
+  private write(...parts: Buffer[]): void {
     if (this.unsent.length === 0) {
       setImmediate(() => {
         const batch = this.unsent;
@@ -188,15 +213,19 @@ export class GoProcess {
         this.socket.write(Buffer.concat(batch));
       });
     }
-    this.unsent.push(...frame);
+    this.unsent.push(...parts);
   }
 
   private onFrame(number: number, meta: Buffer, body: Buffer): void {
-    if (meta.length > 0) {
-      this.running.delete(number);
+    const call = this.calls.get(number);
+    if (meta.length > 0 && this.running.delete(number)) {
+      if (!call) {
+        this.abandoned--;
+        this.stuck = false;
+        clearTimeout(this.stuckTimer);
+      }
       this.sendQueued();
     }
-    const call = this.calls.get(number);
     // Go also answers a call that was given up here.
     if (!call) return;
     call.size += body.length;
@@ -220,7 +249,18 @@ export class GoProcess {
     const call = this.calls.get(number);
     if (!call) return;
     this.remove(number, call);
-    if (!this.queue.delete(number)) this.write([encodeFrame(number, '', 0)]);
+    if (!this.queue.delete(number) && this.running.has(number)) {
+      this.write(encodeCancel(number));
+      this.abandoned++;
+      if (this.abandoned === this.options.maxConcurrentCalls) {
+        this.stuckTimer = setTimeout(() => {
+          this.stuck = true;
+          this.logger.error(
+            'Go routes cannot run: handlers that ignore r.Context() have taken every place',
+          );
+        }, STUCK_AFTER_MS);
+      }
+    }
     call.reject(reason);
   }
 

@@ -83,12 +83,22 @@ describe('lifecycle', () => {
     const t = await startApp({ controllers }, { maxConcurrentCalls: 1 });
     try {
       const go = t.app.get(GoClient, { strict: false });
+      logs.length = 0;
       const started = Date.now();
-      const busy = { handler: 'busy', method: 'GET', url: '/busy?ms=400', timeoutMs: 50 } as const;
+      const busy = { handler: 'busy', method: 'GET', url: '/busy?ms=600', timeoutMs: 50 } as const;
       await assert.rejects(go.invoke(busy), { status: 504 });
       assert.ok(Date.now() - started < 300);
-      assert.equal((await go.invoke({ handler: 'count', method: 'GET' })).status, 200);
-      assert.ok(Date.now() - started >= 400);
+      assert.equal(go.isReady(), true);
+      await until(() => !go.isReady(), 'the process counts as stuck', 500);
+      for (const text of ['"GET busy" failed', 'have taken every place']) {
+        assert.ok(logs.some((l) => l.includes(text)));
+      }
+      // Go gets the time that is left after waiting, not the whole timeout.
+      const echo = await go.invoke({ handler: 'echo', method: 'GET', timeoutMs: 1000 });
+      assert.ok(Date.now() - started >= 600);
+      assert.equal(go.isReady(), true);
+      const { remainingMs } = echo.json<{ remainingMs: number }>();
+      assert.ok(remainingMs > 0 && remainingMs < 900, String(remainingMs));
       // A handler that ends its goroutine gives its place back too.
       await assert.rejects(go.invoke({ handler: 'busy', method: 'POST' }), { status: 500 });
       assert.equal((await go.invoke({ handler: 'count', method: 'GET' })).status, 200);

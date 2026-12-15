@@ -25,7 +25,6 @@ export interface RequestMeta {
   params: Record<string, string>;
   headers: Record<string, string[]>;
   identity: unknown;
-  timeoutMs: number;
 }
 
 export interface ResponseMeta {
@@ -47,12 +46,23 @@ const MAX_META_BYTES = 1024 * 1024;
 /** Go splits a longer body over several frames. */
 const MAX_CHUNK_BYTES = 64 * 1024;
 
-/** Encodes a frame up to its body. A frame without metadata cancels the call. */
-export function encodeFrame(call: number, meta: string, bodyLength: number): Buffer {
-  const metaLength = Buffer.byteLength(meta);
-  if (metaLength > MAX_META_BYTES) {
+/** Returns JSON for `encodeCall`. Throws if `meta` cannot be sent. */
+export function encodeMeta(meta: RequestMeta): string {
+  const json = JSON.stringify(meta);
+  if (Buffer.byteLength(json) > MAX_META_BYTES - 100) {
     throw new Error('The URL, headers and identity of a Go call are too large.');
   }
+  return json;
+}
+
+/** Encodes a call up to its body. The time left is only known when it is sent. */
+export const encodeCall = (call: number, meta: string, timeoutMs: number, bodyLength: number) =>
+  encodeFrame(call, `${meta.slice(0, -1)},"timeoutMs":${timeoutMs}}`, bodyLength);
+
+export const encodeCancel = (call: number) => encodeFrame(call, '', 0);
+
+function encodeFrame(call: number, meta: string, bodyLength: number): Buffer {
+  const metaLength = Buffer.byteLength(meta);
   const frame = Buffer.allocUnsafe(HEADER_BYTES + metaLength);
   frame.writeUInt32LE(call, 0);
   frame.writeUInt32LE(metaLength, 4);

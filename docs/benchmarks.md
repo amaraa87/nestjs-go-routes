@@ -24,7 +24,7 @@ A small TypeScript route, at 50 requests/s while four clients keep the sieve bus
 | TypeScript        | 44.8    | 61.9    |
 | Go                | 2.14    | 2.30    |
 
-The results are from commit `c413b5a`. The next commit changed how calls are counted. In a shorter
+The results are from commit `c413b5a`. The next two commits changed how calls are counted. In a shorter
 comparison of `tiny` it was up to 3% slower with 1 and 10 clients, and the same with 50.
 
 ### What this says
