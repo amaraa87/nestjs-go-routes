@@ -151,14 +151,19 @@ handler may already have done its work, so do not simply call it again. An unkno
 
 ## What a Go handler receives
 
-| In Go                             | Value                                                                     |
-| --------------------------------- | ------------------------------------------------------------------------- |
-| `r.Method`, `r.URL`               | As the client sent them, with repeated query keys                         |
-| `r.PathValue("id")`               | Parameters of the Nest route, decoded                                     |
-| `r.Body`                          | The JSON body, see below                                                  |
-| `r.Header`                        | `Accept`, `Accept-Language`, `X-Request-Id`, trace headers, and your own  |
-| `r.Header.Get("X-Nest-Identity")` | JSON from the `identity` option, or of `invoke()`. A client cannot set it |
-| `r.Context()`                     | Ends at the deadline or when the client disconnects                       |
+This is what `@GoHandler()` routes send. `GoClient.invoke()` takes nothing from the current request: Go
+gets only the `url`, `params`, `headers`, `body` and `identity` that you pass, and a client that
+disconnects cancels the call only if you pass a `signal`. The options `identity`,
+`forwardRequestHeaders` and `forwardRawBody` do not apply to it.
+
+| In Go                             | Value                                                                    |
+| --------------------------------- | ------------------------------------------------------------------------ |
+| `r.Method`, `r.URL`               | As the client sent them, with repeated query keys                        |
+| `r.PathValue("id")`               | Parameters of the Nest route, decoded                                    |
+| `r.Body`                          | The JSON body, see below                                                 |
+| `r.Header`                        | `Accept`, `Accept-Language`, `X-Request-Id`, trace headers, and your own |
+| `r.Header.Get("X-Nest-Identity")` | JSON from the `identity` option. A client cannot set it                  |
+| `r.Context()`                     | Ends at the deadline or when the client disconnects                      |
 
 Cookies and `Authorization` are not forwarded by default. Tell Go who the caller is like this:
 
