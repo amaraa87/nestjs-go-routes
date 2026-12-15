@@ -211,6 +211,12 @@ describe('lifecycle', () => {
       await new Promise(setImmediate);
       block(500);
       assert.equal((await go.invoke({ handler: 'count', method: 'GET' })).status, 200);
+      // The handler returns between the last two ticks of the count, unseen.
+      await giveUp(275);
+      await new Promise((r) => setTimeout(r, 215));
+      await new Promise(setImmediate);
+      block(150);
+      assert.equal((await go.invoke({ handler: 'count', method: 'GET' })).status, 200);
       await giveUp(600);
     } finally {
       await t.close();

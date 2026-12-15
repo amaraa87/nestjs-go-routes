@@ -173,7 +173,7 @@ export class GoProcess {
       const onAbort = () => this.cancel(call, new GoCallAbortedException());
       signal?.addEventListener('abort', onAbort, { once: true });
       const timer = setTimeout(
-        // The timer is late if Node.js was busy. A reply that came in time is read first.
+        // The timer is late if Node.js was busy. Replies that have arrived are read first.
         () => setImmediate(() => this.cancel(call, new GoTimeoutException())),
         timeoutMs,
       );
@@ -283,14 +283,19 @@ export class GoProcess {
   private startStuckTimer(): void {
     if (this.stuckTimer || this.stuck || this.stopping) return;
     let ticks = 0;
-    this.stuckTimer = setInterval(() => {
+    const timer = setInterval(() => {
       if (++ticks < STUCK_AFTER_TICKS) return;
-      this.stopStuckTimer();
-      this.stuck = true;
-      this.logger.error(
-        'Go routes cannot run: handlers that ignore r.Context() have taken every place',
-      );
+      // After the replies that have arrived, which may stop this timer.
+      setImmediate(() => {
+        if (this.stuckTimer !== timer) return;
+        this.stopStuckTimer();
+        this.stuck = true;
+        this.logger.error(
+          'Go routes cannot run: handlers that ignore r.Context() have taken every place',
+        );
+      });
     }, STUCK_TICK_MS);
+    this.stuckTimer = timer;
   }
 
   private stopStuckTimer(): void {
