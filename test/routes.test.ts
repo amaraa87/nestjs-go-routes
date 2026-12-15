@@ -423,8 +423,8 @@ describe('routes', () => {
 
   it('gives no other process a way to call Go', async () => {
     const { json } = await call(t.port, '/env');
-    assert.equal(json.listening, 0);
+    assert.deepEqual(json.listening, []);
     // Programs that a handler starts do not get the socket to Node.js either.
-    assert.equal(json.inherited, 0);
+    assert.deepEqual(json.inherited, []);
   });
 });

@@ -79,6 +79,24 @@ describe('lifecycle', () => {
     }
   });
 
+  it('keeps the place of a handler that runs on after its deadline', async () => {
+    const t = await startApp({ controllers }, { maxConcurrentCalls: 1 });
+    try {
+      const go = t.app.get(GoClient, { strict: false });
+      const started = Date.now();
+      const busy = { handler: 'busy', method: 'GET', url: '/busy?ms=400', timeoutMs: 50 } as const;
+      await assert.rejects(go.invoke(busy), { status: 504 });
+      assert.ok(Date.now() - started < 300);
+      assert.equal((await go.invoke({ handler: 'count', method: 'GET' })).status, 200);
+      assert.ok(Date.now() - started >= 400);
+      // A handler that ends its goroutine gives its place back too.
+      await assert.rejects(go.invoke({ handler: 'busy', method: 'POST' }), { status: 500 });
+      assert.equal((await go.invoke({ handler: 'count', method: 'GET' })).status, 200);
+    } finally {
+      await t.close();
+    }
+  });
+
   it('counts waiting towards the deadline', async () => {
     const t = await startApp({ controllers }, { maxConcurrentCalls: 1 });
     try {
@@ -107,7 +125,9 @@ describe('lifecycle', () => {
     try {
       const go = t.app.get(GoClient, { strict: false });
       const pid = (go as any).supervisor.current.pid;
+      logs.length = 0;
       await assert.rejects(go.invoke({ handler: 'count', method: 'GET' }), { status: 502 });
+      assert.ok(logs.some((l) => l.includes('sent an invalid frame')));
       await until(() => !isAlive(pid), 'the process is gone');
       await until(() => go.isReady(), 'another process is up');
     } finally {
@@ -323,6 +343,8 @@ describe('GoClient', () => {
       const send = (identity: unknown) => go.invoke({ handler: 'echo', method: 'GET', identity });
       await assert.rejects(send(1n), TypeError);
       await assert.rejects(send('x'.repeat(2 ** 20)), /too large/);
+      const rawBody = '{}' as unknown as Buffer;
+      await assert.rejects(go.invoke({ handler: 'echo', method: 'POST', rawBody }), TypeError);
       assert.equal((await send('ok')).status, 200);
     } finally {
       await t.close();

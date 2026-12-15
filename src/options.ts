@@ -18,7 +18,10 @@ export interface GoRoutesOptions {
   maxRequestBytes?: number;
   /** Larger Go responses are rejected with 502. Default 4 MiB. */
   maxResponseBytes?: number;
-  /** Calls that Go runs at the same time. Further calls wait their turn. Default 128. */
+  /**
+   * Calls that Go runs at the same time. Further calls wait their turn. A handler
+   * that keeps running after its deadline still counts. Default 128.
+   */
   maxConcurrentCalls?: number;
   /**
    * Send the bytes the client sent instead of serializing the body that Nest
@@ -131,9 +134,33 @@ export function positive(name: string, value: number | undefined, fallback: numb
   return result;
 }
 
+// The type makes the compiler ask for every option here.
+const OPTION_NAMES: Record<keyof GoRoutesOptions, true> = {
+  binary: true,
+  timeoutMs: true,
+  startupTimeoutMs: true,
+  shutdownGraceMs: true,
+  maxRequestBytes: true,
+  maxResponseBytes: true,
+  maxConcurrentCalls: true,
+  forwardRawBody: true,
+  forwardRequestHeaders: true,
+  forwardResponseHeaders: true,
+  identity: true,
+  restart: true,
+  watch: true,
+  env: true,
+};
+
 export function resolveOptions(options: GoRoutesOptions): ResolvedOptions {
   if (!options?.binary) {
     throw new Error('GoRoutesModule needs the option "binary", for example "./dist/go-routes".');
+  }
+  // TypeScript does not check what a factory returns for names it does not know.
+  for (const name of Object.keys(options)) {
+    if (!Object.hasOwn(OPTION_NAMES, name)) {
+      throw new Error(`GoRoutesModule has no option "${name}".`);
+    }
   }
   const restart = options.restart ?? {};
   return {

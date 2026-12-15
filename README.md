@@ -48,11 +48,11 @@ Often not. On an Apple M6 with 12 cores we measured:
 
 | Route                                    | TypeScript   | Go route     |                  |
 | ---------------------------------------- | ------------ | ------------ | ---------------- |
-| Tiny JSON, 10 clients                    | 88,842 req/s | 35,000 req/s | **2.5× slower**  |
-| CSV aggregation, 1 client                | 12.2 ms CPU  | 6.4 ms CPU   | 1.9× less CPU    |
-| CSV aggregation, 10 clients              | 89 req/s     | 814 req/s    | 9× more requests |
-| CSV aggregation, 10 clients              | 11.7 ms CPU  | 11.4 ms CPU  | no CPU saving    |
-| Small TypeScript route during heavy work | 45.6 ms p50  | 2.2 ms p50   | event loop free  |
+| Tiny JSON, 10 clients                    | 94,808 req/s | 59,234 req/s | **1.6× slower**  |
+| CSV aggregation, 1 client                | 12.0 ms CPU  | 6.3 ms CPU   | 1.9× less CPU    |
+| CSV aggregation, 10 clients              | 89 req/s     | 804 req/s    | 9× more requests |
+| CSV aggregation, 10 clients              | 11.7 ms CPU  | 11.5 ms CPU  | no CPU saving    |
+| Small TypeScript route during heavy work | 44.8 ms p50  | 2.1 ms p50   | event loop free  |
 
 Go helps a route that keeps the CPU busy, mostly because the work leaves the event loop of Node.js
 and can use other cores. Routes that return small JSON or wait for a few
@@ -224,7 +224,7 @@ for use in a readiness check.
 | `shutdownGraceMs`        | 5000           | How long running handlers may take at shutdown                    |
 | `maxRequestBytes`        | 1 MiB          | Express has its own limit too, 100 kB by default                  |
 | `maxResponseBytes`       | 4 MiB          |                                                                   |
-| `maxConcurrentCalls`     | 128            | Calls that run in Go at once. Further calls wait                  |
+| `maxConcurrentCalls`     | 128            | Handlers that run at once. Further calls wait                     |
 | `identity`               | none           | What `@GoHandler()` routes tell Go about the caller. May be async |
 | `forwardRequestHeaders`  | `[]`           | More request headers for Go                                       |
 | `forwardResponseHeaders` | `[]`           | More response headers for clients, such as `Set-Cookie`           |

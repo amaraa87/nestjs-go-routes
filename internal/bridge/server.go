@@ -34,13 +34,14 @@ const (
 	maxChunkBytes   = 64 << 10
 )
 
-// Codes sent in responseMeta.Error. Details go to stderr, never over the wire.
+// Codes sent in responseFailure.Error. Details go to stderr, never over the wire.
 const (
 	errBadRequest       = "bad_request"
 	errRequestTooLarge  = "request_too_large"
 	errNoHandler        = "no_handler"
 	errPanic            = "panic"
 	errTimeout          = "timeout"
+	errCancelled        = "cancelled"
 	errInvalidResponse  = "invalid_response"
 	errResponseTooLarge = "response_too_large"
 )
@@ -128,7 +129,10 @@ func run(handlers map[string]http.HandlerFunc, stdin io.Reader, socket *os.File)
 	b := newBridge(handlers, cfg, conn)
 	disconnected := make(chan struct{})
 	go func() {
-		b.readFrames(conn)
+		// The first is how the parent leaves, the second how run returns.
+		if err := b.readFrames(conn); err != io.EOF && !errors.Is(err, net.ErrClosed) {
+			log.Printf("reading from Node.js: %v", err)
+		}
 		close(disconnected)
 	}()
 	stdinClosed := make(chan struct{})
@@ -219,12 +223,21 @@ func (b *bridge) readFrames(socket io.Reader) error {
 		b.mu.Unlock()
 		b.running.Add(1)
 		go func() {
-			defer b.running.Done()
+			replied := false
+			defer func() {
+				cancel()
+				b.mu.Lock()
+				delete(b.cancels, id)
+				b.mu.Unlock()
+				// The parent counts this call until it gets an answer, and a
+				// handler can end its goroutine with runtime.Goexit.
+				if !replied {
+					b.fail(id, errPanic)
+				}
+				b.running.Done()
+			}()
 			b.call(callCtx, id, data[:metaLen], data[metaLen:])
-			b.mu.Lock()
-			delete(b.cancels, id)
-			b.mu.Unlock()
-			cancel()
+			replied = true
 		}()
 	}
 }
@@ -266,8 +279,12 @@ func (b *bridge) call(ctx context.Context, id uint32, rawMeta, body []byte) {
 	}
 	// The parent has the same deadline, but its clock may fire a little later. It
 	// must not take what a cancelled handler left behind for an answer.
-	if ctx.Err() == context.DeadlineExceeded {
+	switch ctx.Err() {
+	case context.DeadlineExceeded:
 		b.fail(id, errTimeout)
+		return
+	case context.Canceled:
+		b.fail(id, errCancelled)
 		return
 	}
 	response, body, code := rec.finish(key)
@@ -288,6 +305,7 @@ func (b *bridge) fail(id uint32, code string) {
 func (b *bridge) reply(id uint32, response responseMeta, body []byte) {
 	meta, err := json.Marshal(response)
 	if err != nil || len(meta) > maxMetaBytes {
+		log.Printf("the response headers of call %d are too large or invalid (%d bytes): %v", id, len(meta), err)
 		b.fail(id, errInvalidResponse)
 		return
 	}

@@ -90,6 +90,9 @@ export class GoClient {
       assertForwardable(name);
       headers[name.toLowerCase()] = [value].flat();
     }
+    if (call.rawBody && !Buffer.isBuffer(call.rawBody)) {
+      throw new TypeError('The "rawBody" of a Go call must be a Buffer.');
+    }
     let body = call.rawBody;
     if (!body && call.body !== undefined) body = Buffer.from(JSON.stringify(call.body));
     if (body) {

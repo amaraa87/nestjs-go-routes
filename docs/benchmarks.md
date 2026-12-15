@@ -5,39 +5,56 @@
 Apple M6 with 12 cores and 32 GB, macOS 27.2, Node.js 24.24, Go 1.27.5, NestJS 11.2.12 on Express
 5.2.1, 15 December 2026. Medians of five 10-second trials after 5 seconds of warmup. These trials are
 shorter than the script's default of 30 seconds.
-[All tables](../bench/results/mac-m6-2026-12-15.md) ·
-[raw data](../bench/results/mac-m6-2026-12-15.json)
+[All tables](../bench/results/mac-m6-2026-12-15-v2.md) ·
+[raw data](../bench/results/mac-m6-2026-12-15-v2.json)
 
 | Workload, clients | Requests/s, TypeScript → Go route | CPU ms per request | p95 latency, ms |
 | ----------------- | --------------------------------- | ------------------ | --------------- |
-| `tiny`, 1         | 33,258 → 13,082 (0.39×)           | 0.016 → 0.068      | 0.039 → 0.093   |
-| `tiny`, 10        | 88,842 → 35,000 (0.39×)           | 0.011 → 0.058      | 0.196 → 0.446   |
-| `sieve`, 1        | 104 → 149 (1.4×)                  | 10.1 → 6.87        | 10.5 → 7.07     |
-| `sieve`, 10       | 103 → 848 (8.2×)                  | 10.2 → 11.2        | 103 → 17.5      |
-| `csv`, 1          | 86.5 → 189 (2.2×)                 | 12.2 → 6.43        | 13.8 → 5.60     |
-| `csv`, 10         | 89.2 → 814 (9.1×)                 | 11.7 → 11.4        | 200 → 14.6      |
+| `tiny`, 1         | 34,254 → 19,188 (0.56×)           | 0.015 → 0.045      | 0.038 → 0.064   |
+| `tiny`, 10        | 94,808 → 59,234 (0.62×)           | 0.010 → 0.032      | 0.187 → 0.279   |
+| `sieve`, 1        | 104 → 149 (1.4×)                  | 10.2 → 6.83        | 10.8 → 6.99     |
+| `sieve`, 10       | 103 → 840 (8.2×)                  | 10.3 → 11.2        | 103 → 18.3      |
+| `csv`, 1          | 87.7 → 190 (2.2×)                 | 12.0 → 6.28        | 13.7 → 5.53     |
+| `csv`, 10         | 89.2 → 804 (9.0×)                 | 11.7 → 11.5        | 201 → 14.6      |
 
 A small TypeScript route, at 50 requests/s while four clients keep the sieve busy:
 
 | The sieve runs in | p50, ms | p95, ms |
 | ----------------- | ------- | ------- |
-| TypeScript        | 45.6    | 61.9    |
-| Go                | 2.17    | 2.29    |
+| TypeScript        | 44.8    | 61.9    |
+| Go                | 2.14    | 2.30    |
+
+The results are from commit `c413b5a`. The next commit changed how calls are counted. In a shorter
+comparison of `tiny` it was up to 3% slower with 1 and 10 clients, and the same with 50.
 
 ### What this says
 
-- **The bridge costs about 0.05 ms of CPU per call.** A route that does nothing else handles 61%
+- **The bridge costs 0.02 to 0.03 ms of CPU per call.** A route that does nothing else handles 38%
   fewer requests through it.
 - **Go saved at most 1.9× in CPU time**, for `csv` with one client. For `sieve` it was 1.5×. With 10
-  clients on 12 cores there was no saving, and the sieve used 10% more. We did not look into why;
-  slower efficiency cores and shared memory bandwidth are likely reasons. Do not expect a smaller CPU bill from these workloads.
+  clients on 12 cores there was no saving, and the sieve used 9% more. We did not look into why;
+  slower efficiency cores and shared memory bandwidth are likely reasons. Do not expect a smaller CPU
+  bill from these workloads.
 - **The throughput comes from using more cores.** One Node.js process computes on one core. Several
   Node.js processes or worker threads would also use more of them; that is not measured here.
 - **The other routes gain the most.** Heavy work no longer blocks the event loop.
-- **Memory goes up.** Node.js and Go together used 418 MB in `sieve` with 10 clients, against 301 MB
+- **Memory goes up.** Node.js and Go together used 431 MB in `sieve` with 10 clients, against 302 MB
   for Node.js alone.
-- With 50 clients, 55 requests to the TypeScript version hit the 10-second limit of the load
+- With 50 clients, 54 requests to the TypeScript version hit the 10-second limit of the load
   generator, over all trials of `sieve` and `csv`. None did with Go.
+
+### What the socket changed
+
+Until commit `7eea047` the bridge sent HTTP requests over loopback TCP. Measured the same way on the
+same day ([tables](../bench/results/mac-m6-2026-12-15.md)), Go route only:
+
+| `tiny`, clients | HTTP, requests/s | Socket, requests/s | CPU ms per request |
+| --------------- | ---------------- | ------------------ | ------------------ |
+| 1               | 13,082           | 19,188 (1.5×)      | 0.068 → 0.045      |
+| 10              | 35,000           | 59,234 (1.7×)      | 0.058 → 0.032      |
+| 50              | 35,631           | 60,887 (1.7×)      | 0.057 → 0.026      |
+
+Requests per second of the heavy workloads changed by less than 2%. The bridge is a small part of them.
 
 These are two synthetic workloads on one Mac that also ran the load generator and
 some light work. A route that mostly waits for a database will look more like `tiny`.

@@ -111,6 +111,8 @@ describe('options', () => {
     assert.throws(() => GoRoutesModule.forRoot({ binary: '' }), /"binary"/);
     assert.throws(() => GoRoutesModule.forRoot({ binary, timeoutMs: 0 }), /"timeoutMs"/);
     assert.throws(() => GoRoutesModule.forRoot({ binary, timeoutMs: 2 ** 31 }), /"timeoutMs"/);
+    const renamed = { binary, maxConnections: 10 };
+    assert.throws(() => GoRoutesModule.forRoot(renamed), /no option "maxConnections"/);
     for (const name of ['Content-Length', 'transfer-encoding', 'X-Nest-Identity']) {
       assert.throws(
         () => GoRoutesModule.forRoot({ binary, forwardRequestHeaders: [name] }),

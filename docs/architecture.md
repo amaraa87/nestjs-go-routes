@@ -79,7 +79,8 @@ Any incompatible change to this must increase the protocol version in both `src/
 ## Cancellation and shutdown
 
 - The deadline and a client disconnect both send a frame that cancels `r.Context()`. A handler that
-  ignores its context keeps running until it returns.
+  ignores its context keeps running until it returns, and counts towards `maxConcurrentCalls` until
+  then.
 - Both sides keep the deadline. If Go notices it first, it reports that, so that nobody takes the
   empty response of a cancelled handler for an answer.
 - Go stops when its standard input closes. The operating system closes it if Node dies, even with
@@ -114,7 +115,7 @@ default 201 for POST applies.
 **One inherited socket instead of loopback HTTP.** The first version sent HTTP requests to a port on
 127.0.0.1 and needed a secret, because other local processes could connect too. A socket pair has no
 address, so there is nothing to connect to and nothing to keep secret. It is also faster: a tiny
-route went from 35,000 to 60,000 requests per second, because most of the cost was the HTTP client of
+route went from 35,000 to 59,000 requests per second, because most of the cost was the HTTP client of
 Node.js and one system call per request. The price is that we do framing and cancellation ourselves,
 and that calls share one stream: four clients that constantly moved 3 MB bodies raised the median of
 a small call from 0.7 to 1.1 ms, with the same p99.
