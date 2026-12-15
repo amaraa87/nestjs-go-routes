@@ -212,6 +212,37 @@ describe('GoClient', () => {
     }
   });
 
+  // The README warns about this: Go matches "AMOUNT" to a field named "amount".
+  it('sends unknown DTO properties to Go unless they are stripped or left out', async () => {
+    @Controller()
+    class StrictController {
+      constructor(private readonly go: GoClient) {}
+
+      private async seen(body: object) {
+        const res = await this.go.invoke({ handler: 'echo', method: 'POST', body });
+        return JSON.parse(res.json<{ body: string }>().body);
+      }
+      @Post('bare') bare(@Body(new ValidationPipe()) dto: CreateDto) {
+        return this.seen(dto);
+      }
+      @Post('whitelist') whitelist(@Body(new ValidationPipe({ whitelist: true })) dto: CreateDto) {
+        return this.seen(dto);
+      }
+      @Post('named') named(@Body(new ValidationPipe()) dto: CreateDto) {
+        return this.seen({ amount: dto.amount });
+      }
+    }
+    const t = await startApp({ controllers: [StrictController] });
+    try {
+      const sent = { amount: 1, AMOUNT: 2 };
+      assert.deepEqual((await postJson(t.port, '/bare', sent)).json, sent);
+      assert.deepEqual((await postJson(t.port, '/whitelist', sent)).json, { amount: 1 });
+      assert.deepEqual((await postJson(t.port, '/named', sent)).json, { amount: 1 });
+    } finally {
+      await t.close();
+    }
+  });
+
   it('rejects unknown handlers and reserved headers before it calls Go', async () => {
     const t = await startApp({});
     try {

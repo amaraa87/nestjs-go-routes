@@ -133,7 +133,11 @@ constructor(private readonly go: GoClient) {}
 
 @Post('forecast')
 async forecast(@Body() dto: ForecastDto) {
-  const result = await this.go.invoke({ handler: 'reports/forecast', method: 'POST', body: dto });
+  const result = await this.go.invoke({
+    handler: 'reports/forecast',
+    method: 'POST',
+    body: { year: dto.year }, // named fields, so that nothing unexpected reaches Go
+  });
   if (result.status >= 400) throw new HttpException(result.text, result.status);
   return result.json();
 }
@@ -171,7 +175,9 @@ create the application with `{ rawBody: true }`.
 **Do not authorize on a body that Go reads again.** `encoding/json` ignores the case of field names
 and the last one wins. For `{"accountId":1,"ACCOUNTID":2}` a guard sees account 1 in
 `req.body.accountId`, and a Go struct gets account 2. Pass what the guard approved in `identity`, or
-validate a DTO and call `GoClient`.
+call `GoClient` with a body that you build from named fields, such as
+`{ accountId: dto.accountId }`. Validating a DTO is not enough by itself: unless you set
+`whitelist: true`, `ValidationPipe` keeps properties that it does not know.
 
 ## What Nest still does
 
