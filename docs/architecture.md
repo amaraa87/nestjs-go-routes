@@ -84,8 +84,8 @@ Any incompatible change to this must increase the protocol version in both `src/
 - Both sides keep the deadline. Go gets the time that is left when the call is sent, and a call with
   no time left is not sent. If Go notices the deadline first, it reports that, so that nobody takes
   the empty response of a cancelled handler for an answer. If Node.js was busy past the deadline, it
-  first reads what has arrived, so a short reply still counts. A reply larger than the socket's
-  buffer is partly still in Go then, and the call fails with 504.
+  first reads what has arrived, so a short reply still counts. Part of a reply
+  larger than the socket's buffer may still be in Go then, and the call can fail with 504.
 - Go stops when its standard input closes. The operating system closes it if Node dies, even with
   `SIGKILL`, so no process is left behind.
 - Go ignores `SIGINT` and `SIGTERM`. Process managers often signal the whole group, and Node must be
