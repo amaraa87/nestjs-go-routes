@@ -132,11 +132,12 @@ parameters are therefore refused at startup. Keep the method and call Go from it
 constructor(private readonly go: GoClient) {}
 
 @Post('forecast')
-async forecast(@Body() dto: ForecastDto) {
+async forecast(@Body() dto: ForecastDto, @Req() req: AuthenticatedRequest) {
   const result = await this.go.invoke({
     handler: 'reports/forecast',
     method: 'POST',
     body: { year: dto.year }, // named fields, so that nothing unexpected reaches Go
+    identity: req.user, // the module's `identity` option does not apply here
   });
   if (result.status >= 400) throw new HttpException(result.text, result.status);
   return result.json();
@@ -150,14 +151,14 @@ handler may already have done its work, so do not simply call it again. An unkno
 
 ## What a Go handler receives
 
-| In Go                             | Value                                                                    |
-| --------------------------------- | ------------------------------------------------------------------------ |
-| `r.Method`, `r.URL`               | As the client sent them, with repeated query keys                        |
-| `r.PathValue("id")`               | Parameters of the Nest route, decoded                                    |
-| `r.Body`                          | The JSON body, see below                                                 |
-| `r.Header`                        | `Accept`, `Accept-Language`, `X-Request-Id`, trace headers, and your own |
-| `r.Header.Get("X-Nest-Identity")` | JSON from the `identity` option. A client cannot set it                  |
-| `r.Context()`                     | Ends at the deadline or when the client disconnects                      |
+| In Go                             | Value                                                                     |
+| --------------------------------- | ------------------------------------------------------------------------- |
+| `r.Method`, `r.URL`               | As the client sent them, with repeated query keys                         |
+| `r.PathValue("id")`               | Parameters of the Nest route, decoded                                     |
+| `r.Body`                          | The JSON body, see below                                                  |
+| `r.Header`                        | `Accept`, `Accept-Language`, `X-Request-Id`, trace headers, and your own  |
+| `r.Header.Get("X-Nest-Identity")` | JSON from the `identity` option, or of `invoke()`. A client cannot set it |
+| `r.Context()`                     | Ends at the deadline or when the client disconnects                       |
 
 Cookies and `Authorization` are not forwarded by default. Tell Go who the caller is like this:
 
@@ -210,22 +211,22 @@ for use in a readiness check.
 
 ## Options
 
-| Option                   | Default        |                                                           |
-| ------------------------ | -------------- | --------------------------------------------------------- |
-| `binary`                 | required       | Path of the executable, relative to the working directory |
-| `timeoutMs`              | 5000           | Deadline of one call                                      |
-| `startupTimeoutMs`       | 10000          | How long the process may take to become ready             |
-| `shutdownGraceMs`        | 5000           | How long running handlers may take at shutdown            |
-| `maxRequestBytes`        | 1 MiB          | Express has its own limit too, 100 kB by default          |
-| `maxResponseBytes`       | 4 MiB          |                                                           |
-| `maxConnections`         | 128            | Concurrent calls to Go. Further calls wait                |
-| `identity`               | none           | What Go learns about the caller. May be async             |
-| `forwardRequestHeaders`  | `[]`           | More request headers for Go                               |
-| `forwardResponseHeaders` | `[]`           | More response headers for clients, such as `Set-Cookie`   |
-| `forwardRawBody`         | `false`        | Send the original bytes of the body                       |
-| `restart`                | 5, from 200 ms | `{ maxAttempts, initialDelayMs }`, or `false`             |
-| `watch`                  | `false`        | Development: swap the process when the executable changes |
-| `env`                    | `process.env`  | Environment of the Go process                             |
+| Option                   | Default        |                                                                   |
+| ------------------------ | -------------- | ----------------------------------------------------------------- |
+| `binary`                 | required       | Path of the executable, relative to the working directory         |
+| `timeoutMs`              | 5000           | Deadline of one call                                              |
+| `startupTimeoutMs`       | 10000          | How long the process may take to become ready                     |
+| `shutdownGraceMs`        | 5000           | How long running handlers may take at shutdown                    |
+| `maxRequestBytes`        | 1 MiB          | Express has its own limit too, 100 kB by default                  |
+| `maxResponseBytes`       | 4 MiB          |                                                                   |
+| `maxConnections`         | 128            | Concurrent calls to Go. Further calls wait                        |
+| `identity`               | none           | What `@GoHandler()` routes tell Go about the caller. May be async |
+| `forwardRequestHeaders`  | `[]`           | More request headers for Go                                       |
+| `forwardResponseHeaders` | `[]`           | More response headers for clients, such as `Set-Cookie`           |
+| `forwardRawBody`         | `false`        | Send the original bytes of the body                               |
+| `restart`                | 5, from 200 ms | `{ maxAttempts, initialDelayMs }`, or `false`                     |
+| `watch`                  | `false`        | Development: swap the process when the executable changes         |
+| `env`                    | `process.env`  | Environment of the Go process                                     |
 
 `GoRoutesModule.forRootAsync({ imports, inject, useFactory })` takes them from a factory.
 

@@ -35,6 +35,7 @@ export interface GoRoutesOptions {
    * may be async.
    * The result is serialized to JSON in the `X-Nest-Identity` header of the Go
    * request, which a client cannot set.
+   * It applies to `@GoHandler()` routes. Calls to `GoClient.invoke()` pass their own.
    */
   identity?: (context: ExecutionContext) => unknown;
   /** Restarts after a crash, with exponential backoff. `false` disables them. */
