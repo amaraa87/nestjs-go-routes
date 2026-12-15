@@ -1,0 +1,149 @@
+import type { ExecutionContext, InjectionToken, ModuleMetadata } from '@nestjs/common';
+import { validateHeaderName } from 'node:http';
+import { resolve } from 'node:path';
+import { CAPABILITY_HEADER, ERROR_HEADER, IDENTITY_HEADER, META_HEADER } from './protocol.js';
+
+export const GO_ROUTES_OPTIONS = Symbol('GO_ROUTES_OPTIONS');
+
+export interface GoRoutesOptions {
+  /** Path of the executable made by `nestjs-go-routes build`, relative to `process.cwd()`. */
+  binary: string;
+  /** Deadline for one Go call, in milliseconds. Default 5000. */
+  timeoutMs?: number;
+  /** How long the executable may take to report that it is ready. Default 10000. */
+  startupTimeoutMs?: number;
+  /** How long running handlers may take to finish on shutdown. Default 5000. */
+  shutdownGraceMs?: number;
+  /** Larger request bodies are rejected with 413. Default 1 MiB. */
+  maxRequestBytes?: number;
+  /** Larger Go responses are rejected with 502. Default 4 MiB. */
+  maxResponseBytes?: number;
+  /** Connections, and so concurrent calls, to the Go process. Further calls queue. Default 128. */
+  maxConnections?: number;
+  /** Request headers forwarded to Go besides the defaults. */
+  forwardRequestHeaders?: string[];
+  /** Response headers accepted from Go besides the defaults. */
+  forwardResponseHeaders?: string[];
+  /**
+   * Returns what Go should know about the caller. It runs after the guards.
+   * The result is serialized to JSON in the `X-Nest-Identity` header of the Go
+   * request, which a client cannot set.
+   */
+  identity?: (context: ExecutionContext) => unknown;
+  /** Restarts after a crash, with exponential backoff. `false` disables them. */
+  restart?: false | { maxAttempts?: number; initialDelayMs?: number };
+  /** Development only: swap in a new process when the executable is replaced. */
+  watch?: boolean;
+  /** Environment of the Go process. Default `process.env`. */
+  env?: NodeJS.ProcessEnv;
+}
+
+export interface GoRoutesAsyncOptions extends Pick<ModuleMetadata, 'imports'> {
+  useFactory: (...args: any[]) => GoRoutesOptions | Promise<GoRoutesOptions>;
+  inject?: InjectionToken[];
+}
+
+export interface ResolvedOptions {
+  binary: string;
+  timeoutMs: number;
+  startupTimeoutMs: number;
+  shutdownGraceMs: number;
+  maxRequestBytes: number;
+  maxResponseBytes: number;
+  maxConnections: number;
+  requestHeaders: readonly string[];
+  responseHeaders: ReadonlySet<string>;
+  identity?: (context: ExecutionContext) => unknown;
+  restart: false | { maxAttempts: number; initialDelayMs: number };
+  watch: boolean;
+  env: NodeJS.ProcessEnv;
+}
+
+// Neither list has credentials or cookies: forwarding those is opt-in.
+// Content-Type is not listed because the bridge sets it itself.
+const DEFAULT_REQUEST_HEADERS = [
+  'accept',
+  'accept-language',
+  'traceparent',
+  'tracestate',
+  'x-request-id',
+];
+const DEFAULT_RESPONSE_HEADERS = [
+  'cache-control',
+  'content-disposition',
+  'content-language',
+  'content-type',
+  'etag',
+  'expires',
+  'last-modified',
+  'location',
+  'retry-after',
+  'vary',
+];
+
+// Headers that describe one connection or one encoding of the body.
+const NEVER_FORWARDED = new Set([
+  'connection',
+  'content-encoding',
+  'content-length',
+  'expect',
+  'host',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'proxy-connection',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade',
+  CAPABILITY_HEADER,
+  META_HEADER,
+  ERROR_HEADER,
+  IDENTITY_HEADER,
+]);
+
+export function assertForwardable(name: string): void {
+  validateHeaderName(name);
+  if (NEVER_FORWARDED.has(name.toLowerCase())) {
+    throw new Error(`The header "${name}" cannot be forwarded between Nest and Go.`);
+  }
+}
+
+function headerList(defaults: string[], extra: string[] = []): string[] {
+  extra.forEach(assertForwardable);
+  return [...new Set([...defaults, ...extra.map((h) => h.toLowerCase())])];
+}
+
+function positive(name: string, value: number | undefined, fallback: number): number {
+  const result = value ?? fallback;
+  // Node timers overflow above 2^31 - 1 and would fire at once.
+  if (!Number.isInteger(result) || result < 1 || result > 2 ** 31 - 1) {
+    throw new Error(`GoRoutesModule option "${name}" must be a positive integer, got ${value}.`);
+  }
+  return result;
+}
+
+export function resolveOptions(options: GoRoutesOptions): ResolvedOptions {
+  if (!options?.binary) {
+    throw new Error('GoRoutesModule needs the option "binary", for example "./dist/go-routes".');
+  }
+  const restart = options.restart ?? {};
+  return {
+    binary: resolve(options.binary),
+    timeoutMs: positive('timeoutMs', options.timeoutMs, 5_000),
+    startupTimeoutMs: positive('startupTimeoutMs', options.startupTimeoutMs, 10_000),
+    shutdownGraceMs: positive('shutdownGraceMs', options.shutdownGraceMs, 5_000),
+    maxRequestBytes: positive('maxRequestBytes', options.maxRequestBytes, 1024 * 1024),
+    maxResponseBytes: positive('maxResponseBytes', options.maxResponseBytes, 4 * 1024 * 1024),
+    maxConnections: positive('maxConnections', options.maxConnections, 128),
+    requestHeaders: headerList(DEFAULT_REQUEST_HEADERS, options.forwardRequestHeaders),
+    responseHeaders: new Set(headerList(DEFAULT_RESPONSE_HEADERS, options.forwardResponseHeaders)),
+    identity: options.identity,
+    restart: restart && {
+      maxAttempts: positive('restart.maxAttempts', restart.maxAttempts, 5),
+      initialDelayMs: positive('restart.initialDelayMs', restart.initialDelayMs, 200),
+    },
+    watch: options.watch ?? false,
+    env: options.env ?? process.env,
+  };
+}

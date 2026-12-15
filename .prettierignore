@@ -1,0 +1,8 @@
+node_modules
+dist
+.test-dist
+.nestjs-go-routes
+artifacts
+bench/.work
+bench/results
+package-lock.json

@@ -1,0 +1,228 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { copyFileSync, mkdtempSync, renameSync, writeFileSync, chmodSync } from 'node:fs';
+import { get } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, it } from 'node:test';
+import { Body, Controller, Get, Post, ValidationPipe } from '@nestjs/common';
+import { IsInt } from 'class-validator';
+import { GoClient, GoHandler } from '../src/index.js';
+import { call, fixtureBinary, isAlive, logs, postJson, startApp, until } from './support.js';
+
+@Controller()
+class LifecycleController {
+  @Get('count') @GoHandler('count') count() {}
+  @Get('slow') @GoHandler('slow') slow() {}
+  @Post('slow') @GoHandler('slow') stats() {}
+  @Post('die') @GoHandler('env') die() {}
+}
+const controllers = [LifecycleController];
+const pidOf = async (port: number): Promise<number> => (await call(port, '/count')).json.pid;
+
+const script = (text: string): string => {
+  const file = join(mkdtempSync(join(tmpdir(), 'go-routes-')), 'fake');
+  writeFileSync(file, `#!/bin/sh\n${text}\n`);
+  chmodSync(file, 0o755);
+  return file;
+};
+
+describe('lifecycle', () => {
+  it('answers 504 at the deadline and cancels the Go request', async () => {
+    const t = await startApp({ controllers }, { timeoutMs: 150 });
+    try {
+      const res = await call(t.port, '/slow?ms=3000');
+      assert.equal(res.status, 504);
+      await until(
+        async () => (await call(t.port, '/slow', { method: 'POST' })).json.cancelled === 1,
+        'Go saw the deadline',
+      );
+    } finally {
+      await t.close();
+    }
+  });
+
+  it('cancels the Go request when the client disconnects', async () => {
+    const t = await startApp({ controllers }, { timeoutMs: 60_000 });
+    const stats = async () => (await call(t.port, '/slow', { method: 'POST' })).json;
+    try {
+      const req = get({ host: '127.0.0.1', port: t.port, path: '/slow?ms=50000', agent: false });
+      req.on('error', () => {});
+      await until(async () => (await stats()).started === 1, 'the handler runs');
+      assert.equal((await stats()).cancelled, 0);
+      req.destroy();
+      await until(async () => (await stats()).cancelled === 1, 'the handler is cancelled');
+    } finally {
+      await t.close();
+    }
+  });
+
+  it('answers 503 after a crash, then restarts with backoff', async () => {
+    const t = await startApp({ controllers }, { restart: { initialDelayMs: 300 } });
+    try {
+      const client = t.app.get(GoClient, { strict: false });
+      const pid = await pidOf(t.port);
+      assert.equal(client.isReady(), true);
+      // The call that kills the process fails too, and is not retried.
+      assert.equal((await call(t.port, '/die', { method: 'POST' })).status, 503);
+      await until(() => !client.isReady(), 'the crash is noticed', 250);
+      assert.equal((await call(t.port, '/count')).status, 503);
+      await until(() => client.isReady(), 'the process is back');
+      assert.notEqual(await pidOf(t.port), pid);
+    } finally {
+      await t.close();
+    }
+  });
+
+  it('stops restarting after maxAttempts', async () => {
+    const t = await startApp({ controllers }, { restart: { maxAttempts: 1, initialDelayMs: 10 } });
+    try {
+      const client = t.app.get(GoClient, { strict: false });
+      const current = () => (client as any).supervisor.current?.pid as number | undefined;
+      const first = current();
+      await call(t.port, '/die', { method: 'POST' });
+      // Just after the crash the old process may still look ready.
+      await until(() => ![undefined, first].includes(current()), 'the first restart');
+      logs.length = 0;
+      await call(t.port, '/die', { method: 'POST' });
+      await until(() => logs.some((l) => l.includes('Gave up')), 'the limit is reached');
+      await new Promise((r) => setTimeout(r, 200));
+      assert.equal(client.isReady(), false);
+    } finally {
+      await t.close();
+    }
+  });
+
+  it('finishes running requests on shutdown and leaves no process', async () => {
+    const t = await startApp({ controllers });
+    const pid = await pidOf(t.port);
+    const running = call(t.port, '/slow?ms=500');
+    await until(
+      async () => (await call(t.port, '/slow', { method: 'POST' })).json.started === 1,
+      'the handler runs',
+    );
+    const closed = t.close();
+    const res = await running;
+    assert.deepEqual([res.status, res.json], [200, { finished: true }]);
+    await closed;
+    assert.equal(isAlive(pid), false);
+  });
+
+  it('kills a process that does not stop within the grace period', async () => {
+    // Reports ready, then ignores its stdin closing.
+    const binary = script(`echo '{"protocol":1,"port":1,"handlers":[]}' >&3; exec sleep 60`);
+    const t = await startApp({}, { binary, shutdownGraceMs: 50 });
+    const pid = (t.app.get(GoClient, { strict: false }) as any).supervisor.current.pid;
+    assert.equal(isAlive(pid), true);
+    await t.close();
+    assert.equal(isAlive(pid), false);
+  });
+
+  it('leaves no process when Node.js is killed', async () => {
+    const child = spawn(process.execPath, [join(__dirname, 'standalone.js'), fixtureBinary()], {
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    const port = await new Promise<number>((resolve) =>
+      child.stdout.once('data', (d) => resolve(Number(d))),
+    );
+    const pid = await pidOf(port);
+    assert.equal(isAlive(pid), true);
+    child.kill('SIGKILL');
+    await until(() => !isAlive(pid), 'the Go process is gone');
+  });
+
+  it('swaps in a rebuilt executable without dropping a running request', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'go-routes-'));
+    const binary = join(dir, 'app');
+    const replace = (source: string) => {
+      copyFileSync(source, join(dir, 'next'));
+      renameSync(join(dir, 'next'), binary);
+    };
+    replace(fixtureBinary());
+    const t = await startApp({ controllers }, { binary, watch: true });
+    try {
+      const pid = await pidOf(t.port);
+      const running = call(t.port, '/slow?ms=1500');
+      await until(
+        async () => (await call(t.port, '/slow', { method: 'POST' })).json.started === 1,
+        'the handler runs',
+      );
+      replace(fixtureBinary());
+      await until(async () => (await pidOf(t.port)) !== pid, 'the new process serves');
+      assert.deepEqual((await running).json, { finished: true });
+      await until(() => !isAlive(pid), 'the old process is gone');
+
+      const good = await pidOf(t.port);
+      logs.length = 0;
+      replace(script('exit 1'));
+      await until(() => logs.some((l) => l.includes('Keeping the previous')), 'the bad one fails');
+      assert.equal(await pidOf(t.port), good);
+    } finally {
+      await t.close();
+    }
+  });
+});
+
+describe('startup failures', () => {
+  const fails = (options: object, message: RegExp) =>
+    assert.rejects(startApp({ controllers }, options), message);
+
+  it('names a missing executable and the command that builds it', () =>
+    fails({ binary: '/nonexistent/app' }, /does not exist.*nestjs-go-routes build/));
+  it('reports an executable that exits', () =>
+    fails({ binary: script('exit 7') }, /exited with code 7/));
+  it('reports an executable that never becomes ready', () =>
+    fails({ binary: script('exec sleep 60'), startupTimeoutMs: 200 }, /not ready within 200 ms/));
+  it('reports an invalid readiness message', () =>
+    fails({ binary: script('echo nonsense >&3; exec sleep 60') }, /invalid readiness/));
+  it('reports another protocol version', () =>
+    fails(
+      { binary: script(`echo '{"protocol":99,"port":1,"handlers":[]}' >&3; exec sleep 60`) },
+      /speaks protocol 99/,
+    ));
+});
+
+describe('GoClient', () => {
+  class CreateDto {
+    @IsInt() amount!: number;
+  }
+
+  @Controller()
+  class ValidatedController {
+    constructor(private readonly go: GoClient) {}
+
+    @Post('validated')
+    async create(@Body(new ValidationPipe()) dto: CreateDto) {
+      const res = await this.go.invoke({ handler: 'echo', method: 'POST', body: dto });
+      return { seen: JSON.parse(res.json<{ body: string }>().body), status: res.status };
+    }
+  }
+
+  it('calls Go after a DTO was validated', async () => {
+    const t = await startApp({ controllers: [ValidatedController] });
+    try {
+      const good = await postJson(t.port, '/validated', { amount: 3 });
+      assert.deepEqual([good.status, good.json], [201, { seen: { amount: 3 }, status: 200 }]);
+      assert.equal((await postJson(t.port, '/validated', { amount: 'x' })).status, 400);
+    } finally {
+      await t.close();
+    }
+  });
+
+  it('rejects unknown handlers and reserved headers before it calls Go', async () => {
+    const t = await startApp({});
+    try {
+      const go = t.app.get(GoClient, { strict: false });
+      await assert.rejects(go.invoke({ handler: 'nope', method: 'GET' }), /no handler "GET nope"/);
+      await assert.rejects(go.invoke({ handler: '../x', method: 'GET' }), /Invalid Go handler ID/);
+      for (const name of ['X-Nest-Identity', 'x-bridge-capability', 'Connection']) {
+        await assert.rejects(
+          go.invoke({ handler: 'echo', method: 'GET', headers: { [name]: 'x' } }),
+          /cannot be forwarded/,
+        );
+      }
+    } finally {
+      await t.close();
+    }
+  });
+});

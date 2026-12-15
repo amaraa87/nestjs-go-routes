@@ -1,0 +1,144 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import {
+  Controller,
+  Get,
+  Module,
+  Param,
+  Put,
+  Redirect,
+  UseInterceptors,
+  type Type,
+} from '@nestjs/common';
+import { NestFactory } from '@nestjs/core';
+import { GoHandler, GoRoutesModule } from '../src/index.js';
+import { call, fixtureBinary, startApp } from './support.js';
+
+class Noop {
+  intercept(_: unknown, next: { handle(): any }) {
+    return next.handle();
+  }
+}
+
+describe('route validation at startup', () => {
+  const rejects = (controller: Type, message: RegExp) =>
+    assert.rejects(startApp({ controllers: [controller] }), message);
+
+  it('rejects a handler that the executable lacks', () => {
+    @Controller()
+    class C {
+      @Get() @GoHandler('not/there') a() {}
+    }
+    return rejects(C, /lacks handler.*GET not\/there/);
+  });
+
+  it('rejects two routes bound to one handler', () => {
+    @Controller()
+    class C {
+      @Get('a') @GoHandler('echo') a() {}
+      @Get('b') @GoHandler('echo') b() {}
+    }
+    return rejects(C, /C\.b: the Go handler "GET echo" is already bound by C\.a/);
+  });
+
+  it('rejects methods other than GET and POST', () => {
+    @Controller()
+    class C {
+      @Put() @GoHandler('echo') a() {}
+    }
+    return rejects(C, /needs @Get\(\) or @Post\(\), found PUT/);
+  });
+
+  it('rejects parameters, whose pipes would be skipped', () => {
+    @Controller()
+    class C {
+      @Get(':id') @GoHandler('echo') a(@Param('id') _id: string) {}
+    }
+    return rejects(C, /the method has parameters/);
+  });
+
+  it('rejects interceptors that would be skipped', () => {
+    @Controller()
+    class C {
+      @Get() @UseInterceptors(Noop) @GoHandler('echo') a() {}
+    }
+    return rejects(C, /interceptor declared above/);
+  });
+
+  it('rejects decorators that replace the response', () => {
+    @Controller()
+    class C {
+      @Get() @Redirect('/x') @GoHandler('echo') a() {}
+    }
+    return rejects(C, /@Redirect\(\) cannot be combined/);
+  });
+
+  it('rejects unsafe handler IDs when the class is defined', () => {
+    for (const id of ['', '/a', 'a/', 'a//b', '../a', 'A', 'a b', 'a/[id]']) {
+      assert.throws(() => GoHandler(id), /Invalid Go handler ID/, id);
+    }
+  });
+
+  it('fails to start if GoRoutesModule is not imported', () => {
+    @Controller()
+    class C {
+      @Get() @GoHandler('echo') a() {}
+    }
+    @Module({ controllers: [C] })
+    class M {}
+    return assert.rejects(async () => {
+      const app = await NestFactory.create(M, { abortOnError: false });
+      await app.init();
+    }, /GoHandlerInterceptor/);
+  });
+});
+
+describe('options', () => {
+  it('rejects unusable values', () => {
+    const binary = 'x';
+    assert.throws(() => GoRoutesModule.forRoot({ binary: '' }), /"binary"/);
+    assert.throws(() => GoRoutesModule.forRoot({ binary, timeoutMs: 0 }), /"timeoutMs"/);
+    assert.throws(() => GoRoutesModule.forRoot({ binary, timeoutMs: 2 ** 31 }), /"timeoutMs"/);
+    for (const name of ['Content-Length', 'transfer-encoding', 'X-Nest-Identity']) {
+      assert.throws(
+        () => GoRoutesModule.forRoot({ binary, forwardRequestHeaders: [name] }),
+        /cannot be forwarded/,
+      );
+      assert.throws(
+        () => GoRoutesModule.forRoot({ binary, forwardResponseHeaders: [name] }),
+        /cannot be forwarded/,
+      );
+    }
+  });
+
+  it('can come from a factory', async () => {
+    @Controller()
+    class C {
+      @Get('count') @GoHandler('count') a() {}
+    }
+    @Module({
+      imports: [
+        GoRoutesModule.forRootAsync({
+          inject: ['BINARY'],
+          useFactory: (binary: string) => ({ binary }),
+          imports: [
+            {
+              module: class Config {},
+              providers: [{ provide: 'BINARY', useFactory: fixtureBinary }],
+              exports: ['BINARY'],
+            },
+          ],
+        }),
+      ],
+      controllers: [C],
+    })
+    class M {}
+    const app = await NestFactory.create(M, { abortOnError: false });
+    await app.listen(0, '127.0.0.1');
+    try {
+      assert.equal((await call(app.getHttpServer().address().port, '/count')).status, 200);
+    } finally {
+      await app.close();
+    }
+  });
+});

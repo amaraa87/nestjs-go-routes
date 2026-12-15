@@ -1,0 +1,74 @@
+{
+  "name": "nestjs-go-routes",
+  "version": "0.1.0",
+  "description": "Write individual NestJS routes in Go. Keep your guards, routing and deployment.",
+  "keywords": [
+    "nestjs",
+    "go",
+    "golang",
+    "performance",
+    "http"
+  ],
+  "homepage": "https://github.com/amaraa87/nestjs-go-routes#readme",
+  "bugs": "https://github.com/amaraa87/nestjs-go-routes/issues",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/amaraa87/nestjs-go-routes.git"
+  },
+  "license": "UNLICENSED",
+  "private": true,
+  "type": "commonjs",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "nestjs-go-routes": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "go.mod",
+    "cmd",
+    "internal",
+    "!**/*_test.go"
+  ],
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "build": "node scripts/clean.mjs dist && tsc -p tsconfig.build.json",
+    "dev": "tsc -p tsconfig.build.json --watch",
+    "test": "npm run test:go && npm run test:node",
+    "test:go": "go vet ./cmd/... ./internal/... && go test -race ./cmd/... ./internal/...",
+    "test:node": "npm run build && node scripts/clean.mjs .test-dist && tsc -p tsconfig.test.json && node --test --test-reporter=spec --test-concurrency=1 \".test-dist/**/*.test.js\"",
+    "test:example": "node scripts/example.mjs smoke",
+    "demo": "node scripts/example.mjs demo",
+    "bench": "node bench/run.mjs",
+    "format": "prettier --write . && gofmt -w cmd internal test/fixtures examples/basic/go bench",
+    "format:check": "prettier --check . && node scripts/gofmt-check.mjs"
+  },
+  "peerDependencies": {
+    "@nestjs/common": "^11.0.0 || ^12.0.0",
+    "@nestjs/core": "^11.0.0 || ^12.0.0",
+    "reflect-metadata": "^0.1.12 || ^0.2.0",
+    "rxjs": "^7.1.0"
+  },
+  "devDependencies": {
+    "@nestjs/common": "^11.2.12",
+    "@nestjs/core": "^11.2.12",
+    "@nestjs/platform-express": "^11.2.12",
+    "@nestjs/testing": "^11.2.12",
+    "@types/node": "^22.20.8",
+    "class-transformer": "^0.5.1",
+    "class-validator": "^0.15.1",
+    "prettier": "^3.10.3",
+    "reflect-metadata": "^0.2.2",
+    "rxjs": "^7.8.2",
+    "typescript": "^5.9.3"
+  }
+}

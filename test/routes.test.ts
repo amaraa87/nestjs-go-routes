@@ -1,0 +1,361 @@
+import assert from 'node:assert/strict';
+import { after, before, describe, it } from 'node:test';
+import {
+  Controller,
+  ForbiddenException,
+  Get,
+  HttpCode,
+  Injectable,
+  Module,
+  Post,
+  UseGuards,
+  UseInterceptors,
+  type CallHandler,
+  type CanActivate,
+  type ExecutionContext,
+  type NestInterceptor,
+} from '@nestjs/common';
+import { APP_GUARD } from '@nestjs/core';
+import { tap } from 'rxjs';
+import { GoHandler } from '../src/index.js';
+import { call, logs, postJson, startApp, type TestApp } from './support.js';
+
+const trace: string[] = [];
+const unbound = (): never => {
+  throw new Error('controller body ran');
+};
+
+function guard(name: string) {
+  @Injectable()
+  class TracingGuard implements CanActivate {
+    canActivate(context: ExecutionContext): boolean {
+      const req = context.switchToHttp().getRequest();
+      trace.push(name);
+      if (req.headers['x-reject'] === name) throw new ForbiddenException();
+      req.user = { id: 7, name: 'Бат' };
+      return true;
+    }
+  }
+  return TracingGuard;
+}
+
+function interceptor(name: string) {
+  @Injectable()
+  class TracingInterceptor implements NestInterceptor {
+    intercept(_: ExecutionContext, next: CallHandler) {
+      trace.push(`${name}:before`);
+      return next.handle().pipe(tap(() => trace.push(`${name}:after`)));
+    }
+  }
+  return TracingInterceptor;
+}
+
+@Controller('guarded')
+@UseGuards(guard('controller'))
+@UseInterceptors(interceptor('controller'))
+class GuardedController {
+  @Get('go')
+  @UseGuards(guard('method'))
+  @GoHandler('count')
+  @UseInterceptors(interceptor('method'))
+  go() {
+    return unbound();
+  }
+
+  @Get('ts')
+  ts() {
+    return { runtime: 'typescript' };
+  }
+}
+
+// In a module that does not import GoRoutesModule, as in a real application.
+@Controller()
+class PlainController {
+  @Get('echo') @GoHandler('echo') echo() {
+    return unbound();
+  }
+  @Post('echo') @GoHandler('echo') postEcho() {
+    return unbound();
+  }
+  @Get('items/:id/files/*rest') @GoHandler('items') items() {
+    return unbound();
+  }
+  @Get('status') @GoHandler('status') status() {
+    return unbound();
+  }
+  @Post('status') @HttpCode(202) @GoHandler('status') postStatus() {
+    return unbound();
+  }
+  @Get('empty') @GoHandler('empty') empty() {
+    return unbound();
+  }
+  @Post('empty') @GoHandler('empty') postEmpty() {
+    return unbound();
+  }
+  @Get('panics') @GoHandler('panics') panics() {
+    return unbound();
+  }
+  @Get('big') @GoHandler('big') big() {
+    return unbound();
+  }
+  @Get('badjson') @GoHandler('badjson') badjson() {
+    return unbound();
+  }
+  @Get('html') @GoHandler('html') html() {
+    return unbound();
+  }
+  @Get('text') @GoHandler('text') text() {
+    return unbound();
+  }
+  @Post('text') @HttpCode(203) @GoHandler('text') bigNumber() {
+    return unbound();
+  }
+  @Get('headers') @GoHandler('headers') headers() {
+    return unbound();
+  }
+  @Post('headers') @GoHandler('headers') splitting() {
+    return unbound();
+  }
+  @Get('env') @GoHandler('env') env() {
+    return unbound();
+  }
+}
+
+@Module({ controllers: [PlainController] })
+class PlainModule {}
+
+describe('routes', () => {
+  let t: TestApp;
+  before(async () => {
+    t = await startApp(
+      {
+        controllers: [GuardedController],
+        imports: [PlainModule],
+        providers: [{ provide: APP_GUARD, useClass: guard('global') }],
+      },
+      {
+        maxRequestBytes: 2_000,
+        maxResponseBytes: 100_000,
+        forwardRequestHeaders: ['X-Custom'],
+        forwardResponseHeaders: ['X-Allowed'],
+        identity: (context) => context.switchToHttp().getRequest().user,
+      },
+    );
+  });
+  after(() => t.close());
+
+  it('runs every guard and reachable interceptor, and never the controller body', async () => {
+    trace.length = 0;
+    const res = await call(t.port, '/guarded/go');
+    assert.equal(res.status, 200);
+    assert.deepEqual(trace, [
+      'global',
+      'controller',
+      'method',
+      'controller:before',
+      'method:before',
+      'method:after',
+      'controller:after',
+    ]);
+  });
+
+  it('makes no Go call when a global, controller or method guard rejects', async () => {
+    const first = (await call(t.port, '/guarded/go')).json.calls;
+    for (const name of ['global', 'controller', 'method']) {
+      const res = await call(t.port, '/guarded/go', { headers: { 'x-reject': name } });
+      assert.equal(res.status, 403);
+    }
+    assert.equal((await call(t.port, '/guarded/go')).json.calls, first + 1);
+  });
+
+  it('serves repeated and concurrent requests from one process', async () => {
+    const replies = await Promise.all(
+      Array.from({ length: 40 }, () => call(t.port, '/guarded/go')),
+    );
+    assert.equal(new Set(replies.map((r) => r.json.pid)).size, 1);
+    assert.equal(new Set(replies.map((r) => r.json.calls)).size, 40);
+  });
+
+  it('leaves TypeScript routes alone', async () => {
+    const res = await call(t.port, '/guarded/ts');
+    assert.deepEqual([res.status, res.json], [200, { runtime: 'typescript' }]);
+  });
+
+  it('passes path, repeated query keys, Unicode and the deadline', async () => {
+    const path = `/echo?tag=a&tag=b&q=${encodeURIComponent('тайлан 報告 🐎')}&empty=`;
+    const { json, headers } = await call(t.port, path);
+    assert.equal(json.method, 'GET');
+    assert.equal(json.path, '/echo');
+    assert.deepEqual(json.query, { tag: ['a', 'b'], q: ['тайлан 報告 🐎'], empty: [''] });
+    assert.equal(json.requestURI, path);
+    assert.equal(json.hasDeadline, true);
+    assert.match(headers['content-type'] ?? '', /^application\/json/);
+  });
+
+  it('passes named and wildcard parameters, decoded', async () => {
+    const res = await call(t.port, `/items/${encodeURIComponent('а/б')}/files/x/y`);
+    assert.deepEqual(res.json, { id: 'а/б', rest: 'x/y' });
+  });
+
+  it('passes a JSON body, with 201 as the default status of POST', async () => {
+    const res = await postJson(t.port, '/echo', { name: 'Бат', list: [1, null] });
+    assert.equal(res.status, 201);
+    assert.deepEqual(JSON.parse(res.json.body), { name: 'Бат', list: [1, null] });
+    assert.deepEqual(res.json.headers['Content-Type'], ['application/json']);
+  });
+
+  it('accepts a POST without a body', async () => {
+    const res = await call(t.port, '/echo', { method: 'POST' });
+    assert.deepEqual([res.status, res.json.body], [201, '']);
+  });
+
+  it('prefers an explicit Go status over @HttpCode() and the default', async () => {
+    for (const code of [200, 201, 400, 404, 409, 422, 500, 503]) {
+      const get = await call(t.port, `/status?code=${code}`);
+      assert.deepEqual([get.status, get.json], [code, { code }]);
+      const post = await call(t.port, `/status?code=${code}`, { method: 'POST' });
+      assert.deepEqual([post.status, post.json], [code, { code }]);
+    }
+  });
+
+  it('keeps @HttpCode() when Go sets no status, and sends JSON without re-encoding it', async () => {
+    const res = await call(t.port, '/text', { method: 'POST' });
+    assert.equal(res.status, 203);
+    assert.equal(res.text, '{"id": 9007199254740993, "n": 1.0}');
+  });
+
+  it('returns empty responses', async () => {
+    const get = await call(t.port, '/empty');
+    assert.deepEqual([get.status, get.text], [204, '']);
+    assert.equal(get.headers['content-length'], undefined);
+    const post = await call(t.port, '/empty', { method: 'POST' });
+    assert.deepEqual([post.status, post.text], [201, '']);
+  });
+
+  it('answers HEAD from the GET handler', async () => {
+    const res = await call(t.port, '/echo', { method: 'HEAD' });
+    assert.deepEqual([res.status, res.text], [200, '']);
+  });
+
+  it('passes http.Error through as text', async () => {
+    const res = await call(t.port, '/text');
+    assert.deepEqual([res.status, res.text], [404, 'no such report\n']);
+    assert.match(res.headers['content-type'] ?? '', /^text\/plain/);
+  });
+
+  it('returns only approved response headers', async () => {
+    const { headers } = await call(t.port, '/headers');
+    assert.equal(headers['cache-control'], 'max-age=60');
+    assert.equal(headers['vary'], 'Accept, Origin');
+    assert.equal(headers['x-allowed'], 'yes');
+    assert.equal(headers['x-secret'], undefined);
+    assert.equal(headers['set-cookie'], undefined);
+    assert.equal(headers['content-length'], '2');
+  });
+
+  it('refuses a header value that would split the response', async () => {
+    const res = await call(t.port, '/headers', { method: 'POST' });
+    assert.equal(res.status, 502);
+    assert.equal(res.headers['set-cookie'], undefined);
+  });
+
+  it('answers 502 to malformed, unsupported and oversized Go responses', async () => {
+    for (const path of ['/badjson', '/html', '/big']) {
+      assert.equal((await call(t.port, path)).status, 502, path);
+    }
+  });
+
+  it('answers 500 to a panic without its details, and keeps serving', async () => {
+    const res = await call(t.port, '/panics');
+    assert.equal(res.status, 500);
+    assert.doesNotMatch(res.text, /secret/);
+    assert.equal((await call(t.port, '/echo')).status, 200);
+  });
+
+  it('answers 413 to a body over maxRequestBytes', async () => {
+    // A one-element array of a string adds four bytes.
+    assert.equal((await postJson(t.port, '/empty', ['x'.repeat(1_996)])).status, 201);
+    assert.equal((await postJson(t.port, '/empty', ['x'.repeat(1_997)])).status, 413);
+  });
+
+  it('answers 415 to bodies that are not JSON', async () => {
+    for (const type of [
+      'text/plain',
+      'application/x-www-form-urlencoded',
+      'multipart/form-data; boundary=x',
+      'application/octet-stream',
+    ]) {
+      const res = await call(t.port, '/echo', {
+        method: 'POST',
+        body: 'a=b',
+        headers: { 'content-type': type },
+      });
+      assert.equal(res.status, 415, type);
+    }
+    const untyped = await call(t.port, '/echo', { method: 'POST', body: '{}' });
+    assert.equal(untyped.status, 415);
+  });
+
+  it('answers 400 to a GET with a body', async () => {
+    const res = await call(t.port, '/echo', {
+      body: '{}',
+      headers: { 'content-type': 'application/json', 'content-length': 2 },
+    });
+    assert.equal(res.status, 400);
+  });
+
+  it('does not let a client choose the handler, the identity or a hidden header', async () => {
+    const meta = Buffer.from(
+      JSON.stringify({ id: 'env', method: 'GET', url: '/', identity: { id: 1 } }),
+    ).toString('base64url');
+    const { json } = await call(t.port, '/echo', {
+      headers: {
+        'x-bridge-meta': meta,
+        'x-bridge-capability': 'guess',
+        'x-nest-identity': '{"id":1}',
+        authorization: 'Bearer secret',
+        cookie: 'session=secret',
+        'x-custom': 'kept',
+        'x-other': 'dropped',
+      },
+    });
+    assert.equal(json.path, '/echo');
+    assert.deepEqual(json.headers, {
+      'X-Custom': ['kept'],
+      'X-Nest-Identity': ['{"id":7,"name":"Бат"}'],
+    });
+  });
+
+  it('keeps the capability out of environment, arguments, handler requests and logs', async () => {
+    const { status, text, json } = await call(t.port, '/env');
+    assert.equal(status, 200);
+    assert.ok(json.env.length > 0 && json.args.length > 0);
+    const client = (t.app as any).get((await import('../src/index.js')).GoClient, {
+      strict: false,
+    });
+    const capability: string = client.supervisor.current.capability;
+    assert.equal(capability.length, 43);
+    assert.ok(!text.includes(capability));
+    assert.ok(!logs.join('\n').includes(capability));
+  });
+
+  it('refuses loopback calls without the capability', async () => {
+    const { GoClient } = await import('../src/index.js');
+    const port = (t.app as any).get(GoClient, { strict: false }).supervisor.current.port;
+    const meta = Buffer.from(
+      JSON.stringify({ id: 'count', method: 'GET', url: '/', params: {}, headers: {} }),
+    ).toString('base64url');
+    const first = (await call(t.port, '/guarded/go')).json.calls;
+    for (const capability of [undefined, '', 'wrong', 'A'.repeat(43)]) {
+      const res = await call(port, '/invoke', {
+        method: 'POST',
+        headers: {
+          'x-bridge-meta': meta,
+          ...(capability === undefined ? {} : { 'x-bridge-capability': capability }),
+        },
+      });
+      assert.equal(res.status, 401);
+    }
+    assert.equal((await call(t.port, '/guarded/go')).json.calls, first + 1);
+  });
+});
