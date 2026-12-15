@@ -66,6 +66,7 @@ export class GoProcess {
   private lastCall = 0;
   private unsent: Buffer[] = [];
   private onIdle?: () => void;
+  private stopping = false;
 
   private constructor(
     private readonly child: ChildProcess,
@@ -175,6 +176,7 @@ export class GoProcess {
 
   /** Lets running handlers finish, then makes sure that the process is gone. */
   async stop(): Promise<void> {
+    this.stopping = true;
     const timer = setTimeout(
       () => this.child.kill('SIGKILL'),
       Math.min(this.options.shutdownGraceMs, MAX_DELAY_MS),
@@ -197,9 +199,14 @@ export class GoProcess {
   private sendQueued(): void {
     for (const [call, { meta, body, deadline }] of this.queue) {
       if (this.running.size >= this.options.maxConcurrentCalls) return;
+      const timeoutMs = Math.ceil(deadline - performance.now());
+      if (timeoutMs <= 0) {
+        // Its timer is late, because Node.js was busy.
+        this.cancel(call, new GoTimeoutException());
+        continue;
+      }
       this.queue.delete(call);
       this.running.add(call);
-      const timeoutMs = Math.max(1, Math.ceil(deadline - performance.now()));
       this.write(encodeCall(call, meta, timeoutMs, body.length), body);
     }
   }
@@ -223,6 +230,7 @@ export class GoProcess {
         this.abandoned--;
         this.stuck = false;
         clearTimeout(this.stuckTimer);
+        this.stuckTimer = undefined;
       }
       this.sendQueued();
     }
@@ -252,16 +260,23 @@ export class GoProcess {
     if (!this.queue.delete(number) && this.running.has(number)) {
       this.write(encodeCancel(number));
       this.abandoned++;
-      if (this.abandoned === this.options.maxConcurrentCalls) {
-        this.stuckTimer = setTimeout(() => {
-          this.stuck = true;
-          this.logger.error(
-            'Go routes cannot run: handlers that ignore r.Context() have taken every place',
-          );
-        }, STUCK_AFTER_MS);
-      }
+      if (this.abandoned === this.options.maxConcurrentCalls) this.startStuckTimer();
     }
     call.reject(reason);
+  }
+
+  private startStuckTimer(): void {
+    const timer = setTimeout(() => {
+      // If Node.js was busy, replies may be waiting. They are read before this runs.
+      setImmediate(() => {
+        if (this.stuckTimer !== timer || this.stopping) return;
+        this.stuck = true;
+        this.logger.error(
+          'Go routes cannot run: handlers that ignore r.Context() have taken every place',
+        );
+      });
+    }, STUCK_AFTER_MS);
+    this.stuckTimer = timer;
   }
 
   private rejectAll(reason: () => Error): void {

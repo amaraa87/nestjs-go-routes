@@ -21,6 +21,9 @@ class LifecycleController {
 const controllers = [LifecycleController];
 const pidOf = async (port: number): Promise<number> => (await call(port, '/count')).json.pid;
 
+/** Keeps Node.js busy, so that it reads no replies and runs no timers. */
+const block = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
 const script = (text: string): string => {
   const file = join(mkdtempSync(join(tmpdir(), 'go-routes-')), 'fake');
   writeFileSync(file, `#!/bin/sh\n${text}\n`);
@@ -120,6 +123,45 @@ describe('lifecycle', () => {
     } finally {
       await t.close();
     }
+  });
+
+  it('does not send a waiting call whose deadline passed while Node.js was busy', async () => {
+    const t = await startApp({ controllers }, { maxConcurrentCalls: 1 });
+    try {
+      const go = t.app.get(GoClient, { strict: false });
+      const running = go.invoke({ handler: 'slow', method: 'GET', url: '/slow?ms=50' });
+      const waiting = go.invoke({ handler: 'count', method: 'GET', timeoutMs: 200 });
+      // The reply that frees the place is handled before the timer of the waiting call.
+      const { socket } = (go as any).supervisor.current;
+      socket.prependOnceListener('data', () => block(250));
+      await assert.rejects(waiting, { status: 504 });
+      assert.equal((await running).status, 200);
+      assert.equal((await go.invoke({ handler: 'count', method: 'GET' })).json<any>().calls, 1);
+    } finally {
+      await t.close();
+    }
+  });
+
+  it('does not call handlers stuck that returned while Node.js was busy, or on shutdown', async () => {
+    const t = await startApp({ controllers }, { maxConcurrentCalls: 1 });
+    const giveUp = (ms: number) =>
+      assert.rejects(
+        go.invoke({ handler: 'busy', method: 'GET', url: `/busy?ms=${ms}`, timeoutMs: 50 }),
+        { status: 504 },
+      );
+    const go = t.app.get(GoClient, { strict: false });
+    logs.length = 0;
+    try {
+      await giveUp(150);
+      // From here, expired timers run before the replies are read.
+      await new Promise(setImmediate);
+      block(500);
+      assert.equal((await go.invoke({ handler: 'count', method: 'GET' })).status, 200);
+      await giveUp(600);
+    } finally {
+      await t.close();
+    }
+    assert.ok(!logs.some((l) => l.includes('have taken every place')), logs.join('\n'));
   });
 
   it('answers 502 and starts over when Go sends bytes that are not frames', async () => {
