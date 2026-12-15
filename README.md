@@ -55,7 +55,9 @@ Often not. On an Apple M6 with 12 cores we measured:
 | Small TypeScript route during heavy work | 45.6 ms p50  | 2.2 ms p50   | event loop free  |
 
 Go helps a route that keeps the CPU busy, mostly because the work leaves the event loop of Node.js
-and can use other cores. Routes that return small JSON or wait for a database get slower. Measure
+and can use other cores. Routes that return small JSON or wait for a few
+database rows get slower. A handler that reads many rows itself and returns a small result can gain,
+because Node.js then never sees the rows. Measure
 your own route first. See [the benchmarks](docs/benchmarks.md) for everything, including the limits
 of these numbers.
 
@@ -138,8 +140,8 @@ async forecast(@Body() dto: ForecastDto) {
 ```
 
 `invoke()` resolves for every status that the handler chose, so check `result.status`. It throws an
-`HttpException` in the cases under [Failures](#failures). After a 500, 503 or 504 the handler may
-already have done its work, so do not simply call it again. An unknown handler ID throws a plain
+`HttpException` in the cases under [Failures](#failures). After a 499, 500, 502, 503 or 504 the
+handler may already have done its work, so do not simply call it again. An unknown handler ID throws a plain
 `Error`, and only when it is called: the check at startup covers `@GoHandler()` routes alone.
 
 ## What a Go handler receives
@@ -166,6 +168,11 @@ Nest has already parsed the body, so Go receives it serialized again: whitespace
 are lost and **integers above 2^53 are rounded**. If that matters, set `forwardRawBody: true` and
 create the application with `{ rawBody: true }`.
 
+**Do not authorize on a body that Go reads again.** `encoding/json` ignores the case of field names
+and the last one wins. For `{"accountId":1,"ACCOUNTID":2}` a guard sees account 1 in
+`req.body.accountId`, and a Go struct gets account 2. Pass what the guard approved in `identity`, or
+validate a DTO and call `GoClient`.
+
 ## What Nest still does
 
 | Runs                                             | Does not run                                                 |
@@ -189,6 +196,7 @@ and Go cannot inject Nest providers.
 | Response is too large, invalid JSON, or an unsupported type | 502         |
 | Go process is down                                          | 503         |
 | Handler took longer than `timeoutMs`                        | 504         |
+| Client disconnected, or the `signal` of `invoke()` aborted  | 499         |
 
 Details go to the log and never to the client. Calls are never retried. After a crash the process is
 started again, up to five times with increasing delays. `GoClient.isReady()` tells whether it is up,
@@ -242,7 +250,7 @@ no Go toolchain.
 
 ## Supported versions
 
-Tested in CI on Linux (x64) and macOS (arm64), with Node.js 22 and 24, NestJS 11 and 12 on Express,
+Tested in CI on Linux (x64) and macOS (arm64), with Node.js 22, 24 and 26, NestJS 11 and 12 on Express,
 and Go 1.24 and the latest stable release. Fastify is refused at startup. Windows is not supported.
 
 ## Troubleshooting

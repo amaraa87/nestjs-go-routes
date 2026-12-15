@@ -147,8 +147,8 @@ function readBody(req: HttpRequest, raw: boolean): { body?: unknown; rawBody?: B
     return {};
   }
   if (!raw) return { body: req.body };
-  // Guards read the decoded body and Go reads these bytes, so both must mean the
-  // same. Express decodes other charsets, such as UTF-7, in which plain ASCII
+  // Guards read the decoded body and Go reads these bytes, so both must use the
+  // same encoding. Express decodes other charsets, such as UTF-7, in which plain ASCII
   // bytes can spell a different object. Accept exactly one spelling.
   if (!UTF8_JSON.test(contentType)) {
     throw new UnsupportedMediaTypeException('This route only accepts UTF-8');
