@@ -11,6 +11,7 @@ import {
   type Type,
 } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
+import { FastifyAdapter } from '@nestjs/platform-fastify';
 import { GoHandler, GoRoutesModule } from '../src/index.js';
 import { call, fixtureBinary, startApp } from './support.js';
 
@@ -77,6 +78,17 @@ describe('route validation at startup', () => {
     for (const id of ['', '/a', 'a/', 'a//b', '../a', 'A', 'a b', 'a/[id]']) {
       assert.throws(() => GoHandler(id), /Invalid Go handler ID/, id);
     }
+  });
+
+  it('rejects platforms other than Express', async () => {
+    @Controller()
+    class C {
+      @Get() @GoHandler('echo') a() {}
+    }
+    @Module({ imports: [GoRoutesModule.forRoot({ binary: 'x' })], controllers: [C] })
+    class M {}
+    const app = await NestFactory.create(M, new FastifyAdapter(), { abortOnError: false });
+    await assert.rejects(app.init(), /Express platform only, not "fastify"/);
   });
 
   it('fails to start if GoRoutesModule is not imported', () => {

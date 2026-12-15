@@ -41,11 +41,12 @@
     "node": ">=22.12"
   },
   "scripts": {
+    "prepare": "npm run build",
     "build": "node scripts/clean.mjs dist && tsc -p tsconfig.build.json",
     "dev": "tsc -p tsconfig.build.json --watch",
     "test": "npm run test:go && npm run test:node",
     "test:go": "go vet ./cmd/... ./internal/... && go test -race ./cmd/... ./internal/...",
-    "test:node": "npm run build && node scripts/clean.mjs .test-dist && tsc -p tsconfig.test.json && node --test --test-reporter=spec --test-concurrency=1 \".test-dist/**/*.test.js\"",
+    "test:node": "npm run build && node scripts/clean.mjs .test-dist && tsc -p tsconfig.test.json && node --test --test-reporter=spec --test-timeout=120000 --test-concurrency=1 \".test-dist/**/*.test.js\"",
     "test:example": "node scripts/example.mjs smoke",
     "demo": "node scripts/example.mjs demo",
     "bench": "node bench/run.mjs",
@@ -62,6 +63,7 @@
     "@nestjs/common": "^11.2.12",
     "@nestjs/core": "^11.2.12",
     "@nestjs/platform-express": "^11.2.12",
+    "@nestjs/platform-fastify": "^11.2.12",
     "@nestjs/testing": "^11.2.12",
     "@types/node": "^22.20.8",
     "class-transformer": "^0.5.1",

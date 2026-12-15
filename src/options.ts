@@ -20,12 +20,19 @@ export interface GoRoutesOptions {
   maxResponseBytes?: number;
   /** Connections, and so concurrent calls, to the Go process. Further calls queue. Default 128. */
   maxConnections?: number;
+  /**
+   * Send the bytes the client sent instead of serializing the body that Nest
+   * parsed. It keeps integers above 2^53 intact, but changes that middleware
+   * made to `req.body` are lost. Needs `NestFactory.create(App, { rawBody: true })`.
+   */
+  forwardRawBody?: boolean;
   /** Request headers forwarded to Go besides the defaults. */
   forwardRequestHeaders?: string[];
   /** Response headers accepted from Go besides the defaults. */
   forwardResponseHeaders?: string[];
   /**
-   * Returns what Go should know about the caller. It runs after the guards.
+   * Returns what Go should know about the caller. It runs after the guards and
+   * may be async.
    * The result is serialized to JSON in the `X-Nest-Identity` header of the Go
    * request, which a client cannot set.
    */
@@ -51,6 +58,7 @@ export interface ResolvedOptions {
   maxRequestBytes: number;
   maxResponseBytes: number;
   maxConnections: number;
+  forwardRawBody: boolean;
   requestHeaders: readonly string[];
   responseHeaders: ReadonlySet<string>;
   identity?: (context: ExecutionContext) => unknown;
@@ -114,11 +122,13 @@ function headerList(defaults: string[], extra: string[] = []): string[] {
   return [...new Set([...defaults, ...extra.map((h) => h.toLowerCase())])];
 }
 
-function positive(name: string, value: number | undefined, fallback: number): number {
+/** The longest delay of a Node timer. A longer one would fire at once. */
+export const MAX_DELAY_MS = 2 ** 31 - 1;
+
+export function positive(name: string, value: number | undefined, fallback: number): number {
   const result = value ?? fallback;
-  // Node timers overflow above 2^31 - 1 and would fire at once.
-  if (!Number.isInteger(result) || result < 1 || result > 2 ** 31 - 1) {
-    throw new Error(`GoRoutesModule option "${name}" must be a positive integer, got ${value}.`);
+  if (!Number.isInteger(result) || result < 1 || result > MAX_DELAY_MS) {
+    throw new Error(`The option "${name}" must be a positive integer, got ${value}.`);
   }
   return result;
 }
@@ -136,6 +146,7 @@ export function resolveOptions(options: GoRoutesOptions): ResolvedOptions {
     maxRequestBytes: positive('maxRequestBytes', options.maxRequestBytes, 1024 * 1024),
     maxResponseBytes: positive('maxResponseBytes', options.maxResponseBytes, 4 * 1024 * 1024),
     maxConnections: positive('maxConnections', options.maxConnections, 128),
+    forwardRawBody: options.forwardRawBody ?? false,
     requestHeaders: headerList(DEFAULT_REQUEST_HEADERS, options.forwardRequestHeaders),
     responseHeaders: new Set(headerList(DEFAULT_RESPONSE_HEADERS, options.forwardResponseHeaders)),
     identity: options.identity,

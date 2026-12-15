@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { Agent, request, type IncomingHttpHeaders } from 'node:http';
 import type { Readable, Writable } from 'node:stream';
-import type { ResolvedOptions } from './options.js';
+import { MAX_DELAY_MS, type ResolvedOptions } from './options.js';
 import {
   CAPABILITY_HEADER,
   INVOKE_PATH,
@@ -151,7 +151,7 @@ export class GoProcess {
     // Go enforces the grace period itself. This timer is for one that cannot.
     const timer = setTimeout(
       () => this.child.kill('SIGKILL'),
-      this.options.shutdownGraceMs + 1_000,
+      Math.min(this.options.shutdownGraceMs + 1_000, MAX_DELAY_MS),
     );
     await this.exited;
     clearTimeout(timer);

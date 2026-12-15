@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }}, Node ${{ matrix.node }}, Go ${{ matrix.go }}, Nest ${{ matrix.nest }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, node: 22, go: '1.24', nest: 11 }
+          - { os: ubuntu-latest, node: 24, go: stable, nest: 11 }
+          - { os: ubuntu-latest, node: 22, go: stable, nest: 12 }
+          - { os: ubuntu-latest, node: 24, go: stable, nest: 12 }
+          - { os: macos-latest, node: 24, go: stable, nest: 11 }
+    env:
+      # Fail instead of downloading another version of Go than the job names.
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ matrix.go }}
+          cache: false
+      - run: npm ci
+      - if: matrix.nest == 12
+        run: npm install --no-save @nestjs/common@12 @nestjs/core@12 @nestjs/platform-express@12 @nestjs/platform-fastify@12 @nestjs/testing@12
+      - if: matrix.nest == 11 && matrix.node == 24 && matrix.os == 'ubuntu-latest'
+        run: npm run format:check
+      - run: npm test
+      - run: npm run test:example
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -f examples/basic/Dockerfile -t example .
+      - name: Check the image
+        run: |
+          docker run -d --name example -p 3000:3000 example
+          for _ in $(seq 50); do curl -fs localhost:3000/health/ready && break; sleep 0.2; done
+          if docker exec example sh -c 'command -v go'; then echo 'Go is in the image'; exit 1; fi
+          test "$(curl -s -o /dev/null -w '%{http_code}' localhost:3000/reports/export)" = 401
+          curl -fs -H 'Authorization: Bearer demo-token' localhost:3000/reports/export | grep '"runtime":"go"'
+          docker stop -t 10 example
+          docker logs example
+          test "$(docker inspect -f '{{.State.ExitCode}}' example)" != 137

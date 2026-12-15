@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import type { ServerResponse } from 'node:http';
 import { after, before, describe, it } from 'node:test';
 import {
   Controller,
@@ -116,6 +117,12 @@ class PlainController {
   @Post('headers') @GoHandler('headers') splitting() {
     return unbound();
   }
+  @Get('redirect') @GoHandler('redirect') redirect() {
+    return unbound();
+  }
+  @Post('redirect') @GoHandler('redirect') shared() {
+    return unbound();
+  }
   @Get('env') @GoHandler('env') env() {
     return unbound();
   }
@@ -138,7 +145,7 @@ describe('routes', () => {
         maxResponseBytes: 100_000,
         forwardRequestHeaders: ['X-Custom'],
         forwardResponseHeaders: ['X-Allowed'],
-        identity: (context) => context.switchToHttp().getRequest().user,
+        identity: async (context) => context.switchToHttp().getRequest().user,
       },
     );
   });
@@ -204,6 +211,41 @@ describe('routes', () => {
     assert.deepEqual(res.json.headers['Content-Type'], ['application/json']);
   });
 
+  it('can forward the exact bytes of a body', async () => {
+    const exact = '{"id": 9007199254740993}';
+    const send = (port: number, charset = '') =>
+      call(port, '/echo', {
+        method: 'POST',
+        body: exact,
+        headers: { 'content-type': `application/json${charset}` },
+      });
+    // What the option is for: without it, JavaScript rounds the integer.
+    assert.equal((await send(t.port)).json.body, '{"id":9007199254740992}');
+
+    const controllers = [PlainController];
+    const s = await startApp({ controllers }, { forwardRawBody: true }, undefined, {
+      rawBody: true,
+    });
+    try {
+      assert.equal((await send(s.port, '; charset=UTF-8')).json.body, exact);
+      const utf16 = await call(s.port, '/echo', {
+        method: 'POST',
+        body: Buffer.from(exact, 'utf16le'),
+        headers: { 'content-type': 'application/json; charset=utf-16le' },
+      });
+      assert.equal(utf16.status, 415);
+      assert.equal((await call(s.port, '/echo', { method: 'POST' })).json.body, '');
+    } finally {
+      await s.close();
+    }
+    const misconfigured = await startApp({ controllers }, { forwardRawBody: true });
+    try {
+      assert.equal((await send(misconfigured.port)).status, 500);
+    } finally {
+      await misconfigured.close();
+    }
+  });
+
   it('accepts a POST without a body', async () => {
     const res = await call(t.port, '/echo', { method: 'POST' });
     assert.deepEqual([res.status, res.json.body], [201, '']);
@@ -251,6 +293,36 @@ describe('routes', () => {
     assert.equal(headers['x-secret'], undefined);
     assert.equal(headers['set-cookie'], undefined);
     assert.equal(headers['content-length'], '2');
+  });
+
+  it('passes redirects, without the HTML page that Go adds', async () => {
+    const res = await call(t.port, '/redirect');
+    assert.deepEqual([res.status, res.headers.location, res.text], [302, '/elsewhere', '']);
+  });
+
+  it('adds to Vary and Set-Cookie instead of replacing them', async () => {
+    const s = await startApp(
+      { controllers: [PlainController] },
+      { forwardResponseHeaders: ['Set-Cookie'] },
+      (app) => {
+        app.enableCors({ origin: ['https://a.test', 'https://b.test'] });
+        app.use((_req: unknown, res: ServerResponse, next: () => void) => {
+          res.setHeader('set-cookie', 'nest=1');
+          next();
+        });
+      },
+    );
+    try {
+      const { status, headers } = await call(s.port, '/redirect', {
+        method: 'POST',
+        headers: { origin: 'https://a.test' },
+      });
+      assert.equal(status, 201);
+      assert.equal(headers.vary, 'Origin, Accept-Language');
+      assert.deepEqual(headers['set-cookie'], ['nest=1', 'go=1', 'go=2']);
+    } finally {
+      await s.close();
+    }
   });
 
   it('refuses a header value that would split the response', async () => {

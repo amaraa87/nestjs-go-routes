@@ -1,0 +1,26 @@
+{
+  "name": "nestjs-go-routes-example",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Run it with `npm run demo` in the repository root, which installs nestjs-go-routes here.",
+  "scripts": {
+    "build:nest": "tsc -p tsconfig.json",
+    "build:go": "nestjs-go-routes build",
+    "build": "npm run build:nest && npm run build:go",
+    "start": "node dist/main.js",
+    "dev:nest": "tsc -p tsconfig.json --watch --preserveWatchOutput",
+    "dev:go": "nestjs-go-routes dev",
+    "dev:app": "GO_WATCH=1 node --watch dist/main.js"
+  },
+  "dependencies": {
+    "@nestjs/common": "12.6.3",
+    "@nestjs/core": "12.6.3",
+    "@nestjs/platform-express": "12.6.3",
+    "reflect-metadata": "0.2.2",
+    "rxjs": "7.8.2"
+  },
+  "devDependencies": {
+    "@types/node": "22",
+    "typescript": "5.9.3"
+  }
+}

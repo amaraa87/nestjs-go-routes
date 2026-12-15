@@ -110,7 +110,7 @@ describe('lifecycle', () => {
 
   it('kills a process that does not stop within the grace period', async () => {
     // Reports ready, then ignores its stdin closing.
-    const binary = script(`echo '{"protocol":1,"port":1,"handlers":[]}' >&3; exec sleep 60`);
+    const binary = script(`echo '{"protocol":1,"port":1,"handlers":[]}' >&3; exec sleep 600`);
     const t = await startApp({}, { binary, shutdownGraceMs: 50 });
     const pid = (t.app.get(GoClient, { strict: false }) as any).supervisor.current.pid;
     assert.equal(isAlive(pid), true);
@@ -214,6 +214,9 @@ describe('GoClient', () => {
     try {
       const go = t.app.get(GoClient, { strict: false });
       await assert.rejects(go.invoke({ handler: 'nope', method: 'GET' }), /no handler "GET nope"/);
+      for (const timeoutMs of [0, 1.5, NaN, Infinity, 2 ** 31]) {
+        await assert.rejects(go.invoke({ handler: 'echo', method: 'GET', timeoutMs }), /timeoutMs/);
+      }
       await assert.rejects(go.invoke({ handler: '../x', method: 'GET' }), /Invalid Go handler ID/);
       for (const name of ['X-Nest-Identity', 'x-bridge-capability', 'Connection']) {
         await assert.rejects(

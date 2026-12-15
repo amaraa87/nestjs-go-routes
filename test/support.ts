@@ -1,5 +1,10 @@
 import 'reflect-metadata';
-import { Logger, type INestApplication, type ModuleMetadata } from '@nestjs/common';
+import {
+  Logger,
+  type INestApplication,
+  type NestApplicationOptions,
+  type ModuleMetadata,
+} from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync } from 'node:fs';
@@ -44,6 +49,7 @@ export async function startApp(
   parts: Pick<ModuleMetadata, 'controllers' | 'providers' | 'imports'>,
   options: Partial<GoRoutesOptions> = {},
   configure: (app: INestApplication) => void = () => {},
+  appOptions: NestApplicationOptions = {},
 ): Promise<TestApp> {
   class AppModule {}
   Reflect.defineMetadata('controllers', parts.controllers ?? [], AppModule);
@@ -53,7 +59,7 @@ export async function startApp(
     [GoRoutesModule.forRoot({ binary: fixtureBinary(), ...options }), ...(parts.imports ?? [])],
     AppModule,
   );
-  const app = await NestFactory.create(AppModule, { abortOnError: false });
+  const app = await NestFactory.create(AppModule, { abortOnError: false, ...appOptions });
   configure(app);
   await app.listen(0, '127.0.0.1');
   const { port } = app.getHttpServer().address() as AddressInfo;

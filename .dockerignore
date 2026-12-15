@@ -1,0 +1,9 @@
+node_modules
+**/node_modules
+dist
+**/dist
+.git
+artifacts
+.test-dist
+**/.nestjs-go-routes
+bench

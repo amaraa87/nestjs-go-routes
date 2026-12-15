@@ -13,7 +13,7 @@ import {
 } from './errors.js';
 import { ResponseTooLargeError, type GoProcess, type RawResponse } from './go-process.js';
 import { assertHandlerId, handlerKey, type GoMethod } from './handler-id.js';
-import { assertForwardable, type ResolvedOptions } from './options.js';
+import { assertForwardable, positive, type ResolvedOptions } from './options.js';
 import { ERROR_HEADER, decodeResponseMeta } from './protocol.js';
 import type { Supervisor } from './supervisor.js';
 
@@ -28,6 +28,8 @@ export interface GoInvocation {
   headers?: Record<string, string | string[]>;
   /** Serialized to JSON. Leave it out to send no body. */
   body?: unknown;
+  /** UTF-8 encoded JSON to send as it is, instead of `body`. */
+  rawBody?: Buffer;
   /** Serialized to JSON for the `X-Nest-Identity` header. */
   identity?: unknown;
   /** Cancels the call, and the context of the Go request. */
@@ -83,7 +85,7 @@ export class GoClient {
     if (!process.handlers.has(key)) {
       throw new Error(`The Go executable has no handler "${key}".`);
     }
-    if (method === 'GET' && call.body !== undefined) {
+    if (method === 'GET' && (call.body !== undefined || call.rawBody)) {
       throw new Error('A GET call cannot have a body.');
     }
 
@@ -92,14 +94,15 @@ export class GoClient {
       assertForwardable(name);
       headers[name.toLowerCase()] = [value].flat();
     }
-    let body: Buffer = Buffer.alloc(0);
-    if (call.body !== undefined) {
-      body = Buffer.from(JSON.stringify(call.body));
+    let body = call.rawBody;
+    if (!body && call.body !== undefined) body = Buffer.from(JSON.stringify(call.body));
+    if (body) {
       headers['content-type'] = ['application/json'];
     }
+    body ??= Buffer.alloc(0);
     if (body.length > this.options.maxRequestBytes) throw new PayloadTooLargeException();
 
-    const timeoutMs = call.timeoutMs ?? this.options.timeoutMs;
+    const timeoutMs = positive('timeoutMs', call.timeoutMs, this.options.timeoutMs);
     const raw = await this.send(process, call, headers, body, timeoutMs);
     return this.decode(raw, key);
   }

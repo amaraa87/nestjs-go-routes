@@ -46,7 +46,12 @@ function build(options: BuildOptions): void {
   }
   // The generator is a program for this machine and has its own module, so the
   // consumer's target platform, workspace and flags must not apply to it.
-  const hostEnv: NodeJS.ProcessEnv = { ...process.env, GOWORK: 'off', GOFLAGS: '' };
+  const hostEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    GOWORK: 'off',
+    GOFLAGS: '',
+    CGO_ENABLED: '0', // CC may be a cross compiler
+  };
   delete hostEnv.GOOS;
   delete hostEnv.GOARCH;
   go(
@@ -84,9 +89,12 @@ function dev(options: BuildOptions): void {
   };
   rebuild();
   let timer: NodeJS.Timeout | undefined;
-  watch(resolve(options.module), { recursive: true }, (_event, file) => {
-    if (!file || file.split(sep)[0] === GENERATED_DIR) return;
-    if (!/(\.go|^go\.(mod|sum))$/.test(file)) return;
+  const moduleDir = resolve(options.module);
+  watch(moduleDir, { recursive: true }, (_event, file) => {
+    // Any file may be embedded with go:embed. Names with a dot first are the
+    // generated folder, the temporary executable and editor swap files.
+    if (!file || file.split(sep).some((part) => part.startsWith('.'))) return;
+    if (join(moduleDir, file) === resolve(options.out)) return;
     clearTimeout(timer);
     timer = setTimeout(rebuild, 100);
   });

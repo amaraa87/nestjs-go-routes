@@ -6,7 +6,7 @@ import {
   type OnModuleInit,
   type Provider,
 } from '@nestjs/common';
-import { DiscoveryModule, DiscoveryService, MetadataScanner } from '@nestjs/core';
+import { DiscoveryModule, DiscoveryService, HttpAdapterHost, MetadataScanner } from '@nestjs/core';
 import { assertHandlers, findBindings } from './bindings.js';
 import { GoClient } from './go-client.js';
 import {
@@ -29,6 +29,7 @@ export class GoRoutesModule implements OnModuleInit, OnApplicationShutdown {
     @Inject(DiscoveryService) private readonly discovery: DiscoveryService,
     @Inject(MetadataScanner) private readonly scanner: MetadataScanner,
     @Inject(RequiredHandlers) private readonly required: RequiredHandlers,
+    @Inject(HttpAdapterHost) private readonly adapterHost: HttpAdapterHost,
     @Inject(Supervisor) private readonly supervisor: Supervisor,
   ) {}
 
@@ -79,6 +80,11 @@ export class GoRoutesModule implements OnModuleInit, OnApplicationShutdown {
   /** Nest listens only after this resolves, so no request can be too early. */
   async onModuleInit(): Promise<void> {
     this.required.keys = findBindings(this.discovery, this.scanner);
+    // There is no adapter in a standalone application, which has no routes.
+    const platform = this.adapterHost.httpAdapter?.getType();
+    if (this.required.keys.size > 0 && platform && platform !== 'express') {
+      throw new Error(`@GoHandler() supports the Express platform only, not "${platform}".`);
+    }
     await this.supervisor.start();
   }
 

@@ -25,6 +25,7 @@ interface HttpRequest extends IncomingMessage {
   originalUrl?: string;
   params?: Record<string, string | string[]>;
   body?: unknown;
+  rawBody?: Buffer;
 }
 
 /** Answers a route from Go instead of from its controller method. */
@@ -60,13 +61,22 @@ export class GoHandlerInterceptor implements NestInterceptor {
         url: req.originalUrl ?? req.url,
         params: flattenParams(req.params),
         headers: this.pickHeaders(req),
-        body: readBody(req),
-        identity: this.options.identity?.(context),
+        ...readBody(req, this.options.forwardRawBody),
+        identity: await this.options.identity?.(context),
         signal: disconnected.signal,
       });
       const adapter = this.adapterHost.httpAdapter;
       for (const [name, values] of Object.entries(result.headers)) {
-        adapter.setHeader(res, name, (values.length === 1 ? values[0] : values) as string);
+        if (name === 'set-cookie') {
+          // Keep the cookies of guards and middleware.
+          values.forEach((value) => adapter.appendHeader?.(res, name, value));
+        } else if (name === 'vary') {
+          // CORS depends on "Vary: Origin", so add to it instead of replacing it.
+          const all = [res.getHeader(name) ?? [], values].flat().map(String);
+          adapter.setHeader(res, name, all.join(', '));
+        } else {
+          adapter.setHeader(res, name, (values.length === 1 ? values[0] : values) as string);
+        }
       }
       // Otherwise keep what Nest has set: @HttpCode(), or 201 for POST.
       if (result.hasExplicitStatus) adapter.status(res, result.status);
@@ -110,17 +120,18 @@ function flattenParams(params: HttpRequest['params']): Record<string, string> {
 }
 
 /**
- * Returns the JSON body that Nest has parsed, or undefined if the request has
- * none. The request stream itself is already consumed at this point.
+ * Takes the JSON body that Nest has parsed. The request stream itself is
+ * already consumed at this point.
  */
-function readBody(req: HttpRequest): unknown {
+function readBody(req: HttpRequest, raw: boolean): { body?: unknown; rawBody?: Buffer } {
   const length = req.headers['content-length'];
   const hasBody = req.headers['transfer-encoding'] !== undefined || Number(length ?? 0) > 0;
-  if (!hasBody) return undefined;
+  if (!hasBody) return {};
   if (req.method !== 'POST') {
     throw new BadRequestException('This route does not accept a request body');
   }
-  const mediaType = (req.headers['content-type'] ?? '').split(';', 1)[0]?.trim().toLowerCase();
+  const contentType = (req.headers['content-type'] ?? '').toLowerCase();
+  const mediaType = contentType.split(';', 1)[0]?.trim();
   if (mediaType !== 'application/json') {
     throw new UnsupportedMediaTypeException('This route only accepts application/json');
   }
@@ -130,7 +141,17 @@ function readBody(req: HttpRequest): unknown {
     if (Number(length ?? 0) > 0) {
       throw new InternalServerErrorException('The JSON body parser is disabled');
     }
-    return undefined;
+    return {};
   }
-  return req.body;
+  if (!raw) return { body: req.body };
+  const charset = /;\s*charset="?([^\s;"]+)/.exec(contentType)?.[1];
+  if (charset !== undefined && charset !== 'utf-8') {
+    throw new UnsupportedMediaTypeException('This route only accepts UTF-8');
+  }
+  if (!req.rawBody) {
+    throw new InternalServerErrorException(
+      'forwardRawBody needs NestFactory.create(AppModule, { rawBody: true })',
+    );
+  }
+  return { rawBody: req.rawBody };
 }

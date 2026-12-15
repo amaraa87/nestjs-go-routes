@@ -338,7 +338,18 @@ func (r *recorder) send(w http.ResponseWriter, key string) {
 		fail(w, http.StatusBadGateway, errResponseTooLarge)
 		return
 	}
+	// A nil value is how net/http handlers suppress a header.
+	for name, values := range r.sent {
+		if len(values) == 0 {
+			delete(r.sent, name)
+		}
+	}
 	body := r.body.Bytes()
+	if r.status >= 300 && r.status < 400 && r.sent.Get("Location") != "" {
+		// http.Redirect adds a short HTML page that clients do not need.
+		body = nil
+		r.sent.Del("Content-Type")
+	}
 	if len(body) > 0 {
 		if err := checkBody(r.sent, body); err != nil {
 			log.Printf("handler %q returned an unsupported response: %v", key, err)

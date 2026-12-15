@@ -41,7 +41,12 @@ describe('CLI', () => {
 
   it('compiles for another platform', () => {
     const dir = project({ 'go/routes/a/route.go': GOOD });
-    const res = cli(dir, ['build'], { GOOS: 'linux', GOARCH: 'amd64', CGO_ENABLED: '0' });
+    const res = cli(dir, ['build'], {
+      GOOS: 'linux',
+      GOARCH: 'amd64',
+      CGO_ENABLED: '0',
+      CC: 'no-such-compiler',
+    });
     assert.equal(res.status, 0, res.stderr);
     const magic = readFileSync(join(dir, 'dist/go-routes')).subarray(0, 4).toString('latin1');
     assert.equal(magic, '\x7fELF');
@@ -79,7 +84,7 @@ describe('CLI', () => {
   });
 
   it('rebuilds in dev mode, and survives a compile error', async () => {
-    const dir = project({ 'go/routes/a/route.go': GOOD });
+    const dir = project({ 'go/routes/a/route.go': GOOD, 'go/routes/a/data.sql': 'a' });
     const child = spawn(process.execPath, [CLI, 'dev'], { cwd: dir });
     let output = '';
     child.stdout.on('data', (d) => (output += d));
@@ -91,6 +96,9 @@ describe('CLI', () => {
       await until(() => count('Keeping the last working') === 1, 'it reports the error', 60_000);
       writeFileSync(join(dir, 'go/routes/a/route.go'), `${GOOD}// changed\n`);
       await until(() => count('Built') >= 2, 'it rebuilds', 60_000);
+      const before = count('Built');
+      writeFileSync(join(dir, 'go/routes/a/data.sql'), 'b');
+      await until(() => count('Built') > before, 'it rebuilds for embedded files', 60_000);
     } finally {
       child.kill();
     }
