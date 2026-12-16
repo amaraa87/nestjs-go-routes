@@ -90,8 +90,11 @@ The source is in [`examples/basic`](examples/basic).
    # in a clone of this repository
    npm ci && npm pack
    # in your application
-   npm install ../nestjs-go-routes/nestjs-go-routes-0.1.0.tgz
+   npm install ../nestjs-go-routes/nestjs-go-routes-0.2.0.tgz
    ```
+
+   If you commit that file, check its version number when you replace it: pnpm keeps the installed
+   package if the file name is the same.
 
 2. Create a Go module next to `src`, and a handler in it:
 
