@@ -13,14 +13,26 @@ function summary(samples, pick) {
   return list.length === 1 ? mid : `${mid} (${format(list[0])}–${format(list.at(-1))})`;
 }
 
+const failures = (samples) => samples.reduce((sum, s) => sum + s.errors + s.timeouts, 0);
+
+/** The other route of the mixed workload. Older files only have its `heavyRps`. */
+function heavyColumns(samples) {
+  const heavy = samples.map((s) => s.heavy ?? { rps: s.heavyRps });
+  const complete = heavy.every((s) => s.p95 !== undefined);
+  return [
+    summary(heavy, (s) => s.rps),
+    complete ? summary(heavy, (s) => s.p95) : '–',
+    complete ? failures(heavy) : '–',
+  ];
+}
+
 function table(cell) {
   const mixed = cell.kind === 'mixed';
   const lines = [
-    `| | req/s | CPU ms/req | p50 ms | p95 ms | p99 ms | loop delay p99 ms | RSS MB | failed |${mixed ? ' heavy req/s |' : ''}`,
-    `|---|---|---|---|---|---|---|---|---|${mixed ? '---|' : ''}`,
+    `| | req/s | CPU ms/req | p50 ms | p95 ms | p99 ms | loop delay p99 ms | RSS MB | failed |${mixed ? ' heavy req/s | heavy p95 ms | heavy failed |' : ''}`,
+    `|---|---|---|---|---|---|---|---|---|${mixed ? '---|---|---|' : ''}`,
   ];
   for (const [name, samples] of Object.entries(cell.samples)) {
-    const failed = samples.reduce((sum, s) => sum + s.errors + s.timeouts, 0);
     const row = [
       NAMES[name],
       summary(samples, (s) => s.rps),
@@ -31,8 +43,8 @@ function table(cell) {
       summary(samples, (s) => s.p99),
       samples[0].eventLoopDelayMs ? summary(samples, (s) => s.eventLoopDelayMs.p99) : '–',
       summary(samples, (s) => s.peakRssMb),
-      failed,
-      ...(mixed ? [summary(samples, (s) => s.heavyRps)] : []),
+      failures(samples),
+      ...(mixed ? heavyColumns(samples) : []),
     ];
     lines.push(`| ${row.join(' | ')} |`);
   }

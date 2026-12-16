@@ -233,7 +233,7 @@ for (const workload of WORKLOADS) {
 const mixed = async (name, seconds) => {
   const heavy = load(name, 'sieve', { concurrency: 4, seconds });
   const light = await load(name, 'light', { concurrency: 20, seconds, rate: 50 });
-  return { ...light, heavyRps: (await heavy).rps };
+  return { ...light, heavy: await heavy };
 };
 await cell(
   { kind: 'mixed', workload: 'light', rate: 50 },
