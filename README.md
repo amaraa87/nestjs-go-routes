@@ -90,7 +90,7 @@ The source is in [`examples/basic`](examples/basic).
    # in a clone of this repository
    npm ci && npm pack
    # in your application
-   npm install ../nestjs-go-routes/nestjs-go-routes-0.2.0.tgz
+   npm install ../nestjs-go-routes/nestjs-go-routes-0.3.0.tgz
    ```
 
    If you commit that file, check its version number when you replace it: pnpm keeps the installed
@@ -219,7 +219,23 @@ and Go cannot inject Nest providers.
 | Client disconnected, or the `signal` of `invoke()` aborted  | 499         |
 
 Details go to the log and never to the client. Calls are never retried. After a crash the process is
-started again, up to five times with increasing delays.
+started again, five times with increasing delays and then once a minute. A process that stops
+answering is killed about five seconds after a call to it timed out, and replaced the same way.
+
+By default the application does not start without a working Go process. With `required: false` it
+does: the Go routes answer 503 and the process is tried again as after a crash. That suits an
+application whose other routes matter more, or that can do the work without Go:
+
+```ts
+if (this.go.isReady()) {
+  try {
+    return (await this.go.invoke({ handler: 'report', method: 'GET' })).json();
+  } catch {
+    // Only for work that is safe to do twice.
+  }
+}
+return this.slowerReport();
+```
 
 Pass `r.Context()` to everything that can block. A handler that ignores it keeps running after the
 504 and keeps its place in `maxConcurrentCalls`. `GoClient.isReady()`, for use in a readiness check,
@@ -231,6 +247,7 @@ have taken every place.
 | Option                   | Default        |                                                                   |
 | ------------------------ | -------------- | ----------------------------------------------------------------- |
 | `binary`                 | required       | Path of the executable, relative to the working directory         |
+| `required`               | `true`         | Whether the application must not start without Go                 |
 | `timeoutMs`              | 5000           | Deadline of one call                                              |
 | `startupTimeoutMs`       | 10000          | How long the process may take to become ready                     |
 | `shutdownGraceMs`        | 5000           | How long running handlers may take at shutdown                    |
@@ -243,7 +260,7 @@ have taken every place.
 | `forwardRequestHeaders`  | `[]`           | More request headers for Go                                       |
 | `forwardResponseHeaders` | `[]`           | More response headers for clients, such as `Set-Cookie`           |
 | `forwardRawBody`         | `false`        | Send the original bytes of the body                               |
-| `restart`                | 5, from 200 ms | `{ maxAttempts, initialDelayMs }`, or `false`                     |
+| `restart`                | 5, from 200 ms | `{ maxAttempts, initialDelayMs, retryAfterMs }`, or `false`       |
 | `watch`                  | `false`        | Development: swap the process when the executable changes         |
 | `env`                    | `process.env`  | Environment of the Go process                                     |
 

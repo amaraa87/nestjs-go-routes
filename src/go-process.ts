@@ -1,6 +1,7 @@
 import { Logger } from '@nestjs/common';
 import { spawn, type ChildProcess } from 'node:child_process';
 import type { Socket } from 'node:net';
+import { relative } from 'node:path';
 import type { Writable } from 'node:stream';
 import {
   GoBadResponseException,
@@ -16,6 +17,7 @@ import {
   encodeCall,
   encodeCancel,
   encodeMeta,
+  encodeProbe,
   parseReady,
   type ReadyMessage,
   type RequestMeta,
@@ -29,6 +31,12 @@ const MAX_READY_BYTES = 1024 * 1024;
  */
 const STUCK_AFTER_TICKS = 5;
 const STUCK_TICK_MS = 50;
+/**
+ * A process that is silent for so long after a call was given up hangs. Far more
+ * than one needs whose handlers keep every processor busy. Also counted in ticks.
+ */
+const HUNG_AFTER_TICKS = 10;
+const HUNG_TICK_MS = 500;
 /** Calls are joined into one write up to this size. A larger call is written alone. */
 const MAX_BATCH_BYTES = 256 * 1024;
 
@@ -63,6 +71,8 @@ export class GoProcess {
   /** Whether no call can start, because of calls that ran past their deadline. */
   private stuck = false;
   private stuckTimer?: NodeJS.Timeout;
+  /** Runs from a call that was given up until Go sends anything. */
+  private hungTimer?: NodeJS.Timeout;
   private readonly logger = new Logger('GoRoutes');
   readonly handlers: ReadonlySet<string>;
   private readonly calls = new Map<number, PendingCall>();
@@ -92,6 +102,7 @@ export class GoProcess {
     this.handlers = new Set(handlers);
     const reader = new FrameReader((call, meta, body) => this.onFrame(call, meta, body));
     socket.on('data', (chunk: Buffer) => {
+      this.stopHungTimer();
       try {
         reader.push(chunk);
       } catch (err) {
@@ -121,6 +132,7 @@ export class GoProcess {
     // Do not rely on end-of-file: a program that Go started could hold the other end.
     void exited.then(() => {
       this.stopStuckTimer();
+      this.stopHungTimer();
       socket.destroy();
     });
   }
@@ -137,17 +149,23 @@ export class GoProcess {
   static async start(options: ResolvedOptions): Promise<GoProcess> {
     // File descriptor 3 is one end of a socket pair, which no other process can
     // reach. Calls do not use standard output, because handlers may print.
-    const child = spawn(options.binary, [], {
-      stdio: ['pipe', 'inherit', 'inherit', 'pipe'],
-      env: options.env,
-    });
+    let child: ChildProcess;
+    try {
+      child = spawn(options.binary, [], {
+        stdio: ['pipe', 'inherit', 'inherit', 'pipe'],
+        env: options.env,
+      });
+    } catch (err) {
+      // Such as ENOEXEC. Others, such as ENOENT, are emitted as 'error'.
+      throw new Error(`${options.binary} could not be started: ${(err as Error).message}`);
+    }
     const exited = new Promise<string>((resolve) => {
       child.once('error', (err: NodeJS.ErrnoException) => {
         // 'error' is also emitted when a signal cannot be sent.
         if (child.pid !== undefined) return;
         resolve(
           err.code === 'ENOENT'
-            ? `${options.binary} does not exist. Build it with "nestjs-go-routes build".`
+            ? `${options.binary} does not exist. Build it with "nestjs-go-routes build --out ${relative('', options.binary)}".`
             : `${options.binary} could not be started: ${err.message}`,
         );
       });
@@ -216,6 +234,7 @@ export class GoProcess {
   async stop(): Promise<void> {
     this.stopping = true;
     this.stopStuckTimer();
+    this.stopHungTimer();
     const timer = setTimeout(
       () => this.child.kill('SIGKILL'),
       Math.min(this.options.shutdownGraceMs, MAX_DELAY_MS),
@@ -331,6 +350,7 @@ export class GoProcess {
       this.cancels.push(encodeCancel(number));
       this.abandoned++;
       this.flushSoon();
+      this.startHungTimer();
     }
     call.reject(reason);
   }
@@ -370,6 +390,32 @@ export class GoProcess {
   private stopStuckTimer(): void {
     clearInterval(this.stuckTimer);
     this.stuckTimer = undefined;
+  }
+
+  /**
+   * Go answers a cancelled call at once, unless its handler ignores that. The
+   * probe tells such a process from one that hangs, and is rarely needed.
+   */
+  private startHungTimer(): void {
+    if (this.hungTimer || this.stopping) return;
+    let ticks = 0;
+    const timer = setInterval(() => {
+      if (++ticks === 1 && !this.socket.destroyed) this.socket.write(encodeProbe(this.nextCall()));
+      if (ticks < HUNG_AFTER_TICKS) return;
+      // After the replies that have arrived, which stop this timer.
+      setImmediate(() => {
+        if (this.hungTimer !== timer) return;
+        this.stopHungTimer();
+        this.logger.error(`Killing Go process ${this.pid}: it does not answer`);
+        this.child.kill('SIGKILL');
+      });
+    }, HUNG_TICK_MS);
+    this.hungTimer = timer;
+  }
+
+  private stopHungTimer(): void {
+    clearInterval(this.hungTimer);
+    this.hungTimer = undefined;
   }
 
   private rejectAll(reason: () => Error): void {

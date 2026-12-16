@@ -61,6 +61,9 @@ export const encodeCall = (call: number, meta: string, timeoutMs: number, bodyLe
 
 export const encodeCancel = (call: number) => encodeFrame(call, '', 0);
 
+/** A call that no handler can have, which Go answers with an error. */
+export const encodeProbe = (call: number) => encodeFrame(call, '{"method":"PROBE","url":"/"}', 0);
+
 function encodeFrame(call: number, meta: string, bodyLength: number): Buffer {
   const metaLength = Buffer.byteLength(meta);
   const frame = Buffer.allocUnsafe(HEADER_BYTES + metaLength);

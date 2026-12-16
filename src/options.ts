@@ -8,6 +8,12 @@ export const GO_ROUTES_OPTIONS = Symbol('GO_ROUTES_OPTIONS');
 export interface GoRoutesOptions {
   /** Path of the executable made by `nestjs-go-routes build`, relative to `process.cwd()`. */
   binary: string;
+  /**
+   * Whether the application must not start without a working Go process. With
+   * `false` it starts anyway: its Go routes answer 503 until a later try succeeds.
+   * Default `true`.
+   */
+  required?: boolean;
   /** Deadline for one Go call, in milliseconds. Default 5000. */
   timeoutMs?: number;
   /** How long the executable may take to report that it is ready. Default 10000. */
@@ -48,8 +54,13 @@ export interface GoRoutesOptions {
    * It applies to `@GoHandler()` routes. Calls to `GoClient.invoke()` pass their own.
    */
   identity?: (context: ExecutionContext) => unknown;
-  /** Restarts after a crash, with exponential backoff. `false` disables them. */
-  restart?: false | { maxAttempts?: number; initialDelayMs?: number };
+  /**
+   * Restarts after a crash, with exponential backoff. After `maxAttempts` failures
+   * in a row (default 5) it tries again every `retryAfterMs` (default 60000), or
+   * gives up with `retryAfterMs: false`. `restart: false` disables restarts.
+   */
+  restart?:
+    false | { maxAttempts?: number; initialDelayMs?: number; retryAfterMs?: number | false };
   /** Development only: swap in a new process when the executable is replaced. */
   watch?: boolean;
   /** Environment of the Go process. Default `process.env`. */
@@ -63,6 +74,7 @@ export interface GoRoutesAsyncOptions extends Pick<ModuleMetadata, 'imports'> {
 
 export interface ResolvedOptions {
   binary: string;
+  required: boolean;
   timeoutMs: number;
   startupTimeoutMs: number;
   shutdownGraceMs: number;
@@ -75,7 +87,7 @@ export interface ResolvedOptions {
   requestHeaders: readonly string[];
   responseHeaders: ReadonlySet<string>;
   identity?: (context: ExecutionContext) => unknown;
-  restart: false | { maxAttempts: number; initialDelayMs: number };
+  restart: false | { maxAttempts: number; initialDelayMs: number; retryAfterMs: number | false };
   watch: boolean;
   env: NodeJS.ProcessEnv;
 }
@@ -146,6 +158,7 @@ export function positive(name: string, value: number | undefined, fallback: numb
 // The type makes the compiler ask for every option here.
 const OPTION_NAMES: Record<keyof GoRoutesOptions, true> = {
   binary: true,
+  required: true,
   timeoutMs: true,
   startupTimeoutMs: true,
   shutdownGraceMs: true,
@@ -176,6 +189,7 @@ export function resolveOptions(options: GoRoutesOptions): ResolvedOptions {
   const restart = options.restart ?? {};
   return {
     binary: resolve(options.binary),
+    required: options.required ?? true,
     timeoutMs: positive('timeoutMs', options.timeoutMs, 5_000),
     startupTimeoutMs: positive('startupTimeoutMs', options.startupTimeoutMs, 10_000),
     shutdownGraceMs: positive('shutdownGraceMs', options.shutdownGraceMs, 5_000),
@@ -191,6 +205,9 @@ export function resolveOptions(options: GoRoutesOptions): ResolvedOptions {
     restart: restart && {
       maxAttempts: positive('restart.maxAttempts', restart.maxAttempts, 5),
       initialDelayMs: positive('restart.initialDelayMs', restart.initialDelayMs, 200),
+      retryAfterMs:
+        restart.retryAfterMs !== false &&
+        positive('restart.retryAfterMs', restart.retryAfterMs, 60_000),
     },
     watch: options.watch ?? false,
     env: options.env ?? process.env,
