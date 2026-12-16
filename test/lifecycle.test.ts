@@ -818,7 +818,7 @@ describe('startup failures', () => {
 
   it('forgets a planned restart when a rebuild was faster', async () => {
     const binary = join(mkdtempSync(join(tmpdir(), 'go-routes-')), 'app');
-    const restart = { initialDelayMs: 1_000 };
+    const restart = { maxAttempts: 1, initialDelayMs: 2_000, retryAfterMs: false } as const;
     const t = await startApp({ controllers }, { binary, required: false, restart, watch: true });
     const go = t.app.get(GoClient, { strict: false });
     try {
@@ -827,8 +827,9 @@ describe('startup failures', () => {
       const killed = performance.now();
       process.kill(await pidOf(t.port), 'SIGKILL');
       await until(() => !go.isReady(), 'it is gone');
+      // Its only restart: the planned one never ran, so it does not count.
       await until(() => go.isReady(), 'its own restart');
-      assert.ok(performance.now() - killed > 1_900, 'not after the delay of the second failure');
+      assert.ok(performance.now() - killed > 1_950, 'that is the planned one');
     } finally {
       await t.close();
     }

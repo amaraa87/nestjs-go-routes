@@ -127,11 +127,13 @@ export class Supervisor {
       }
       delay = retryAfterMs;
     }
-    this.failures++;
     this.restartTimer = setTimeout(() => {
       this.enqueue(async () => {
         // A watched rebuild may have brought a process up in the meantime.
-        if (!this.process) await this.swap();
+        if (this.process) return;
+        // Counted only now: one that was planned and never ran is no failure.
+        this.failures++;
+        await this.swap();
       }).catch((err: Error) => {
         this.logger.error(`Restart failed: ${err.message}`);
         this.scheduleRestart();
