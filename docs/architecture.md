@@ -109,6 +109,9 @@ with the bridge. Without a limit, a slow Go route would let waiting bodies pile 
 suffer too. A call that is larger than `maxQueuedBytes` can still wait if it is the only one, so that
 this option never forbids a body that `maxRequestBytes` allows.
 
+**One deadline for the identity and the call.** `timeoutMs` is how long a Go route may take. A slow
+lookup in `identity` uses up a part of it instead of adding to it.
+
 **A method-level interceptor, not a global one.** `@GoHandler()` adds its own interceptor to the
 method. Global and controller interceptors run around it, TypeScript routes have no extra step, and
 an application that forgets to import the module fails at startup.

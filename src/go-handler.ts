@@ -3,6 +3,7 @@ import {
   Inject,
   Injectable,
   InternalServerErrorException,
+  Logger,
   SetMetadata,
   UnsupportedMediaTypeException,
   UseInterceptors,
@@ -14,6 +15,7 @@ import {
 import { HttpAdapterHost, Reflector } from '@nestjs/core';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { of, type Observable } from 'rxjs';
+import { GoCallAbortedException, GoTimeoutException } from './errors.js';
 import { GoClient } from './go-client.js';
 import { assertHandlerId, type GoMethod } from './handler-id.js';
 import { GO_ROUTES_OPTIONS, type ResolvedOptions } from './options.js';
@@ -31,6 +33,8 @@ interface HttpRequest extends IncomingMessage {
 /** Answers a route from Go instead of from its controller method. */
 @Injectable()
 export class GoHandlerInterceptor implements NestInterceptor {
+  private readonly logger = new Logger('GoRoutes');
+
   constructor(
     @Inject(GoClient) private readonly client: GoClient,
     @Inject(GO_ROUTES_OPTIONS) private readonly options: ResolvedOptions,
@@ -55,15 +59,21 @@ export class GoHandlerInterceptor implements NestInterceptor {
     if (res.destroyed || req.socket.destroyed) disconnected.abort();
 
     try {
+      const deadline = performance.now() + this.options.timeoutMs;
+      const body = readBody(req, this.options.forwardRawBody);
+      const identity = await this.identify(context, handler, disconnected.signal);
+      const timeoutMs = Math.ceil(deadline - performance.now());
+      if (timeoutMs <= 0) throw this.identityTooLate(handler);
       const result = await this.client.invoke({
         handler,
         method: req.method as GoMethod | 'HEAD',
         url: req.originalUrl ?? req.url,
         params: flattenParams(req.params),
         headers: this.pickHeaders(req),
-        ...readBody(req, this.options.forwardRawBody),
-        identity: await this.options.identity?.(context),
+        ...body,
+        identity,
         signal: disconnected.signal,
+        timeoutMs,
       });
       const adapter = this.adapterHost.httpAdapter;
       for (const [name, values] of Object.entries(result.headers)) {
@@ -85,6 +95,40 @@ export class GoHandlerInterceptor implements NestInterceptor {
     } finally {
       res.off('close', onClose);
     }
+  }
+
+  /**
+   * Waits for the `identity` option no longer than for the whole call. What it
+   * returns after that is ignored.
+   */
+  private async identify(
+    context: ExecutionContext,
+    handler: string,
+    disconnected: AbortSignal,
+  ): Promise<unknown> {
+    if (disconnected.aborted) throw new GoCallAbortedException();
+    const identity = this.options.identity?.(context);
+    if (typeof (identity as PromiseLike<unknown> | undefined)?.then !== 'function') return identity;
+    let timer: NodeJS.Timeout | undefined;
+    let onAbort = () => {};
+    try {
+      return await Promise.race([
+        identity,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(this.identityTooLate(handler)), this.options.timeoutMs);
+          onAbort = () => reject(new GoCallAbortedException());
+          disconnected.addEventListener('abort', onAbort, { once: true });
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+      disconnected.removeEventListener('abort', onAbort);
+    }
+  }
+
+  private identityTooLate(handler: string): Error {
+    this.logger.error(`The identity for Go handler "${handler}" took too long`);
+    return new GoTimeoutException();
   }
 
   private pickHeaders(req: HttpRequest): Record<string, string | string[]> {
