@@ -74,8 +74,8 @@ export class GoProcess {
   private watchTimer?: NodeJS.Timeout;
   /** Ticks of the watch since Go last sent anything. */
   private silentTicks = 0;
-  /** Called once when the process has not answered for seconds. */
-  onHung?: () => void;
+  /** Called once the process has not answered for seconds, and on until it does or is gone. */
+  onHung?: (first: boolean) => void;
   private readonly logger = new Logger('GoRoutes');
   readonly handlers: ReadonlySet<string>;
   private readonly calls = new Map<number, PendingCall>();
@@ -416,7 +416,9 @@ export class GoProcess {
         if (this.watchTimer !== timer || this.socket.destroyed) return;
         this.silentTicks++;
         if (this.silentTicks === 1) this.socket.write(encodeProbe(this.nextCall()));
-        if (this.silentTicks === HUNG_AFTER_TICKS) this.onHung?.();
+        if (this.silentTicks >= HUNG_AFTER_TICKS) {
+          this.onHung?.(this.silentTicks === HUNG_AFTER_TICKS);
+        }
       });
     }, WATCH_TICK_MS);
     this.watchTimer = timer;

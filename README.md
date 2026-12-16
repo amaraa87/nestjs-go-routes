@@ -90,7 +90,7 @@ The source is in [`examples/basic`](examples/basic).
    # in a clone of this repository
    npm ci && npm pack
    # in your application
-   npm install ../nestjs-go-routes/nestjs-go-routes-0.3.1.tgz
+   npm install ../nestjs-go-routes/nestjs-go-routes-0.3.2.tgz
    ```
 
    If you commit that file, check its version number when you replace it: pnpm keeps the installed
@@ -241,8 +241,9 @@ return this.slowerReport(); // Only for work that is safe to do twice.
 
 Pass `r.Context()` to everything that can block. A handler that ignores it keeps running after the
 504 and keeps its place in `maxConcurrentCalls`. `GoClient.isReady()`, for use in a readiness check,
-is false while the process is down, has lost its connection or has not answered for a second, and
-while such handlers have taken every place.
+is false while the process is down or has lost its connection, while such handlers have taken every
+place, and from about 1.5 seconds after a call timed out until the process answers again. A process
+that hangs while nothing calls it is not noticed.
 
 ## Options
 
