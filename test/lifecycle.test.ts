@@ -14,6 +14,7 @@ import { call, fixtureBinary, isAlive, logs, postJson, startApp, until } from '.
 @Controller()
 class LifecycleController {
   @Get('count') @GoHandler('count') count() {}
+  @Get('echo') @GoHandler('echo') echo() {}
   @Get('slow') @GoHandler('slow') slow() {}
   @Post('slow') @GoHandler('slow') stats() {}
   @Post('die') @GoHandler('env') die() {}
@@ -56,6 +57,85 @@ describe('lifecycle', () => {
       assert.equal((await stats()).cancelled, 0);
       req.destroy();
       await until(async () => (await stats()).cancelled === 1, 'the handler is cancelled');
+    } finally {
+      await t.close();
+    }
+  });
+
+  it('counts the identity towards the deadline, and calls nothing when it comes too late', async () => {
+    let wait: Promise<unknown> | undefined;
+    const identity = () => {
+      if (wait) {
+        // Like a query builder, which can be awaited but is no Promise.
+        const answer = wait;
+        return { then: answer.then.bind(answer) };
+      }
+      const end = Date.now() + 450;
+      while (Date.now() < end);
+      return { id: 1 };
+    };
+    const t = await startApp({ controllers }, { timeoutMs: 400, identity });
+    const go = t.app.get(GoClient, { strict: false });
+    const calls = async () =>
+      (await go.invoke({ handler: 'count', method: 'GET' })).json<{ calls: number }>().calls;
+    const tooLate = () => logs.filter((l) => l.includes('identity')).length;
+    try {
+      const before = await calls();
+      logs.length = 0;
+      let answer = (_: unknown) => {};
+      wait = new Promise((resolve) => (answer = resolve));
+      const started = Date.now();
+      assert.equal((await call(t.port, '/count')).status, 504);
+      assert.ok(Date.now() - started < 1_000);
+      assert.equal(tooLate(), 1, logs.join('\n'));
+      answer({ id: 1 });
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(await calls(), before + 1);
+
+      wait = new Promise((resolve) => setTimeout(resolve, 200));
+      const { remainingMs } = (await call(t.port, '/echo')).json;
+      assert.ok(remainingMs > 0 && remainingMs <= 205, String(remainingMs));
+
+      wait = undefined;
+      assert.equal((await call(t.port, '/count')).status, 504);
+      assert.equal(tooLate(), 2, logs.join('\n'));
+    } finally {
+      await t.close();
+    }
+  });
+
+  it('does not wait for the identity of a client that has left', async () => {
+    const asked: ((identity: unknown) => void)[] = [];
+    const identity = () => new Promise((resolve) => asked.push(resolve));
+    let guard = Promise.resolve();
+    let guarded = 0;
+    const t = await startApp({ controllers }, { timeoutMs: 300, identity }, (app) =>
+      app.useGlobalGuards({ canActivate: () => (guarded++, guard.then(() => true)) }),
+    );
+    const go = t.app.get(GoClient, { strict: false });
+    const leaveWhen = async (condition: () => boolean, what: string) => {
+      const req = get({ host: '127.0.0.1', port: t.port, path: '/count', agent: false });
+      req.on('error', () => {});
+      await until(condition, what);
+      const left = new Promise((r) => req.on('close', r));
+      req.destroy();
+      await left;
+      await new Promise((r) => setTimeout(r, 50));
+    };
+    logs.length = 0;
+    try {
+      await leaveWhen(() => asked.length === 1, 'the identity is asked');
+      let pass = () => {};
+      guard = new Promise((resolve) => (pass = resolve));
+      await leaveWhen(() => guarded === 2, 'the guard runs');
+      pass();
+      await new Promise((r) => setTimeout(r, 400));
+      assert.equal(asked.length, 1);
+      assert.deepEqual(logs, []);
+      asked[0]!({ id: 1 });
+      await new Promise((r) => setTimeout(r, 50));
+      const { calls } = (await go.invoke({ handler: 'count', method: 'GET' })).json<any>();
+      assert.equal(calls, 1);
     } finally {
       await t.close();
     }

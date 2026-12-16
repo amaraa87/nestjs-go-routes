@@ -175,6 +175,9 @@ GoRoutesModule.forRoot({
 });
 ```
 
+It may return a promise. The time that takes counts towards `timeoutMs`, and Go is not called if the
+deadline passes or the client leaves in the meantime.
+
 Nest has already parsed the body, so Go receives it serialized again: whitespace and duplicate keys
 are lost and **integers above 2^53 are rounded**. If that matters, set `forwardRawBody: true` and
 create the application with `{ rawBody: true }`.
@@ -209,7 +212,7 @@ and Go cannot inject Nest providers.
 | Response is too large, invalid JSON, or an unsupported type | 502         |
 | Go process is down                                          | 503         |
 | Too many calls wait for a place: see `maxQueuedCalls`       | 503         |
-| Handler took longer than `timeoutMs`                        | 504         |
+| Handler and `identity` took longer than `timeoutMs`         | 504         |
 | Client disconnected, or the `signal` of `invoke()` aborted  | 499         |
 
 Details go to the log and never to the client. Calls are never retried. After a crash the process is
