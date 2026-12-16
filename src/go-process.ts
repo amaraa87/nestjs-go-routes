@@ -56,7 +56,7 @@ interface QueuedCall {
 /** One running Go executable and the socket to it. */
 export class GoProcess {
   /** Whether handlers that ignore their cancellation have taken every place. */
-  stuck = false;
+  private stuck = false;
   private stuckTimer?: NodeJS.Timeout;
   private readonly logger = new Logger('GoRoutes');
   readonly handlers: ReadonlySet<string>;
@@ -96,12 +96,26 @@ export class GoProcess {
     socket.on('error', (err) =>
       this.logger.error(`Socket to Go process ${this.pid} failed: ${err.message}`),
     );
-    socket.on('close', () => this.rejectAll(() => new GoUnavailableException()));
+    socket.on('close', () => {
+      this.rejectAll(() => new GoUnavailableException());
+      // Without its socket it is of no use. It stops after its handlers, or is made
+      // to. The supervisor replaces it once it has exited.
+      const timer = setTimeout(() => {
+        this.logger.error(`Killing Go process ${this.pid}: it lives on without its socket`);
+        child.kill('SIGKILL');
+      }, options.shutdownGraceMs);
+      void exited.then(() => clearTimeout(timer));
+    });
     // Do not rely on end-of-file: a program that Go started could hold the other end.
     void exited.then(() => {
       this.stopStuckTimer();
       socket.destroy();
     });
+  }
+
+  /** Whether calls can be made and have a chance to run. */
+  get usable(): boolean {
+    return !this.stuck && !this.socket.destroyed;
   }
 
   get pid(): number | undefined {

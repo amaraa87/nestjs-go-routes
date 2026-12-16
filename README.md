@@ -215,7 +215,8 @@ started again, up to five times with increasing delays.
 
 Pass `r.Context()` to everything that can block. A handler that ignores it keeps running after the
 504 and keeps its place in `maxConcurrentCalls`. `GoClient.isReady()`, for use in a readiness check,
-is false while the process is down or such handlers have taken every place.
+is false while the process is down or has lost its connection, and while such handlers have taken
+every place.
 
 ## Options
 

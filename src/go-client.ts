@@ -74,7 +74,7 @@ export class GoClient {
    * It is false while handlers that ran past their deadline take every place.
    */
   isReady(): boolean {
-    return this.supervisor.current?.stuck === false;
+    return this.supervisor.current?.usable ?? false;
   }
 
   /**

@@ -86,6 +86,9 @@ Any incompatible change to this must increase the protocol version in both `src/
   the empty response of a cancelled handler for an answer. If Node.js was busy past the deadline, it
   first reads what has arrived, so a short reply still counts. Part of a reply
   larger than the socket's buffer may still be in Go then, and the call can fail with 504.
+- If the socket closes while the process lives on, the running calls get 503 and `isReady()` turns
+  false at once. The process has `shutdownGraceMs` to stop by itself and is then killed. Its exit
+  starts the usual restart.
 - Go stops when its standard input closes. The operating system closes it if Node dies, even with
   `SIGKILL`, so no process is left behind.
 - Go ignores `SIGINT` and `SIGTERM`. Process managers often signal the whole group, and Node must be
