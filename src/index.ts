@@ -1,6 +1,7 @@
 export {
   GoBadResponseException,
   GoCallAbortedException,
+  GoOverloadedException,
   GoTimeoutException,
   GoUnavailableException,
 } from './errors.js';

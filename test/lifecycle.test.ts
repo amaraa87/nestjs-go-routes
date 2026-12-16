@@ -82,6 +82,138 @@ describe('lifecycle', () => {
     }
   });
 
+  it('refuses calls when too many wait, and takes new ones once one has left', async () => {
+    const t = await startApp({ controllers }, { maxConcurrentCalls: 1, maxQueuedCalls: 2 });
+    try {
+      const go = t.app.get(GoClient, { strict: false });
+      const slow = (ms: number, signal?: AbortSignal) =>
+        go.invoke({ handler: 'slow', method: 'GET', url: `/slow?ms=${ms}`, signal });
+      const stop = new AbortController();
+      // One takes the place and two wait, although all are made in one turn.
+      const accepted = [slow(300), slow(0)];
+      const cancelled = assert.rejects(slow(0, stop.signal), { status: 499 });
+      logs.length = 0;
+      const refused = Date.now();
+      for (let i = 0; i < 3; i++) {
+        await assert.rejects(slow(0), { status: 503, name: 'GoOverloadedException' });
+      }
+      assert.ok(Date.now() - refused < 100);
+      assert.equal(logs.length, 1, logs.join('\n'));
+      assert.match(logs[0]!, /Refusing calls to Go: 3 wait/);
+      stop.abort();
+      await cancelled;
+      accepted.push(slow(0));
+      await assert.rejects(slow(0), { status: 503 });
+      for (const { status } of await Promise.all(accepted)) assert.equal(status, 200);
+      const stats = await go.invoke({ handler: 'slow', method: 'POST' });
+      assert.deepEqual(stats.json(), { started: 3, cancelled: 0 });
+      // The next overload is reported again.
+      logs.length = 0;
+      const again = [slow(0), slow(0), slow(0)];
+      await assert.rejects(slow(0), { status: 503 });
+      assert.equal(logs.length, 1, logs.join('\n'));
+      await Promise.all(again);
+    } finally {
+      await t.close();
+    }
+  });
+
+  it('refuses calls when those that wait hold too many bytes', async () => {
+    const t = await startApp({ controllers }, { maxConcurrentCalls: 1, maxQueuedBytes: 2_500 });
+    try {
+      const go = t.app.get(GoClient, { strict: false });
+      const echo = (bytes: number, options = {}) =>
+        go.invoke({ handler: 'echo', method: 'POST', body: 'x'.repeat(bytes), ...options });
+      const running = go.invoke({ handler: 'slow', method: 'GET', url: '/slow?ms=300' });
+      await new Promise(setImmediate);
+      // A call that is larger than the limit can still be made, alone.
+      await assert.rejects(echo(5_000, { timeoutMs: 20 }), { status: 504 });
+      const waiting = [echo(1_000), echo(1_000)];
+      await assert.rejects(echo(1_000), { status: 503 });
+      // Its room came back when the first one timed out, and comes back when these are sent.
+      for (const { status } of await Promise.all([running, ...waiting])) assert.equal(status, 200);
+      assert.equal((await echo(1_000)).status, 200);
+    } finally {
+      await t.close();
+    }
+  });
+
+  it('writes no further calls while Go does not read, and loses none', async () => {
+    const t = await startApp({ controllers });
+    const go = t.app.get(GoClient, { strict: false });
+    const { pid, socket } = (go as any).supervisor.current;
+    try {
+      process.kill(pid, 'SIGSTOP');
+      const body = 'x'.repeat(1_000_000);
+      const stop = new AbortController();
+      const calls = Array.from({ length: 8 }, () =>
+        go.invoke({ handler: 'echo', method: 'POST', body }),
+      );
+      const cancelled = assert.rejects(
+        go.invoke({ handler: 'slow', method: 'GET', url: '/slow?ms=0', signal: stop.signal }),
+        { status: 499 },
+      );
+      await new Promise((r) => setTimeout(r, 100));
+      assert.ok(socket.writableLength < 1_100_000, String(socket.writableLength));
+      stop.abort();
+      await cancelled;
+      process.kill(pid, 'SIGCONT');
+      for (const reply of await Promise.all(calls)) {
+        assert.equal(JSON.parse(reply.json<{ body: string }>().body).length, body.length);
+      }
+      const stats = await go.invoke({ handler: 'slow', method: 'POST' });
+      assert.deepEqual(stats.json(), { started: 0, cancelled: 0 });
+    } finally {
+      process.kill(pid, 'SIGCONT');
+      await t.close();
+    }
+  });
+
+  it('sends what waits as soon as Go has read, and not only after its next reply', async () => {
+    const t = await startApp({ controllers });
+    const go = t.app.get(GoClient, { strict: false });
+    const url = `/slow?ms=1000&x=${'x'.repeat(1_000_000)}`;
+    try {
+      const large = go.invoke({ handler: 'slow', method: 'GET', url });
+      const first = await Promise.race([
+        large.then(() => 'the large one'),
+        go.invoke({ handler: 'count', method: 'GET' }).then(() => 'the small one'),
+      ]);
+      assert.equal(first, 'the small one');
+      assert.equal((await large).status, 200);
+    } finally {
+      await t.close();
+    }
+  });
+
+  it('is not ready while Go does not read its calls', async () => {
+    const t = await startApp({ controllers });
+    const go = t.app.get(GoClient, { strict: false });
+    const { pid } = (go as any).supervisor.current;
+    // Too large for the buffer of the socket.
+    const url = `/busy?ms=2000&x=${'x'.repeat(1_000_000)}`;
+    try {
+      process.kill(pid, 'SIGSTOP');
+      logs.length = 0;
+      await assert.rejects(go.invoke({ handler: 'busy', method: 'GET', url, timeoutMs: 50 }), {
+        status: 504,
+      });
+      assert.equal(go.isReady(), true);
+      await until(() => !go.isReady(), 'the process counts as stuck', 1_000);
+      assert.ok(
+        logs.some((l) => l.includes('does not read')),
+        logs.join('\n'),
+      );
+      process.kill(pid, 'SIGCONT');
+      // It is enough that Go reads again. That handler runs on, but there are other places.
+      await until(() => go.isReady(), 'the process counts as usable', 1_000);
+      assert.equal((await go.invoke({ handler: 'count', method: 'GET' })).status, 200);
+    } finally {
+      process.kill(pid, 'SIGCONT');
+      await t.close();
+    }
+  });
+
   it('keeps the place of a handler that runs on after its deadline', async () => {
     const t = await startApp({ controllers }, { maxConcurrentCalls: 1 });
     try {

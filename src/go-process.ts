@@ -5,6 +5,7 @@ import type { Writable } from 'node:stream';
 import {
   GoBadResponseException,
   GoCallAbortedException,
+  GoOverloadedException,
   GoTimeoutException,
   GoUnavailableException,
 } from './errors.js';
@@ -28,6 +29,8 @@ const MAX_READY_BYTES = 1024 * 1024;
  */
 const STUCK_AFTER_TICKS = 5;
 const STUCK_TICK_MS = 50;
+/** Calls are joined into one write up to this size. A larger call is written alone. */
+const MAX_BATCH_BYTES = 256 * 1024;
 
 export interface RawResponse {
   /** A ResponseMeta as JSON. */
@@ -49,13 +52,15 @@ interface PendingCall {
 interface QueuedCall {
   meta: string;
   body: Buffer;
+  /** Of both. */
+  size: number;
   /** On the clock of `performance.now()`. */
   deadline: number;
 }
 
 /** One running Go executable and the socket to it. */
 export class GoProcess {
-  /** Whether handlers that ignore their cancellation have taken every place. */
+  /** Whether no call can start, because of calls that ran past their deadline. */
   private stuck = false;
   private stuckTimer?: NodeJS.Timeout;
   private readonly logger = new Logger('GoRoutes');
@@ -67,6 +72,9 @@ export class GoProcess {
   private abandoned = 0;
   /** Calls that wait for a place, oldest first. */
   private readonly queue = new Map<number, QueuedCall>();
+  private queuedBytes = 0;
+  /** Whether calls were refused since the queue was last empty. */
+  private overloaded = false;
   private lastCall = 0;
   private cancels: Buffer[] = [];
   private flushing = false;
@@ -92,6 +100,10 @@ export class GoProcess {
         child.kill('SIGKILL');
         socket.destroy();
       }
+    });
+    socket.on('drain', () => {
+      this.unstick();
+      this.flushSoon();
     });
     socket.on('error', (err) =>
       this.logger.error(`Socket to Go process ${this.pid} failed: ${err.message}`),
@@ -183,6 +195,8 @@ export class GoProcess {
     const meta = encodeMeta(request);
     if (signal?.aborted) throw new GoCallAbortedException();
     if (this.socket.destroyed) throw new GoUnavailableException();
+    const size = Buffer.byteLength(meta) + body.length;
+    this.assertRoom(size);
     return new Promise((resolve, reject) => {
       const onAbort = () => this.cancel(call, new GoCallAbortedException());
       signal?.addEventListener('abort', onAbort, { once: true });
@@ -192,7 +206,8 @@ export class GoProcess {
         timeoutMs,
       );
       this.calls.set(call, { resolve, reject, timer, signal, onAbort, chunks: [], size: 0 });
-      this.queue.set(call, { meta, body, deadline: performance.now() + timeoutMs });
+      this.queue.set(call, { meta, body, size, deadline: performance.now() + timeoutMs });
+      this.queuedBytes += size;
       this.flushSoon();
     });
   }
@@ -210,6 +225,25 @@ export class GoProcess {
     (this.child.stdin as Writable).end();
     await this.exited;
     clearTimeout(timer);
+  }
+
+  /** Every call waits here until the end of the turn, also if there are free places. */
+  private assertRoom(size: number): void {
+    const { maxConcurrentCalls, maxQueuedCalls, maxQueuedBytes } = this.options;
+    const free = maxConcurrentCalls - this.running.size;
+    if (
+      this.queue.size >= free + maxQueuedCalls ||
+      (this.queue.size > 0 && this.queuedBytes + size > maxQueuedBytes)
+    ) {
+      // Once, because there can be thousands in a second.
+      if (!this.overloaded) {
+        this.logger.error(
+          `Refusing calls to Go: ${this.queue.size} wait, with ${this.queuedBytes} bytes`,
+        );
+      }
+      this.overloaded = true;
+      throw new GoOverloadedException();
+    }
   }
 
   private nextCall(): number {
@@ -238,19 +272,27 @@ export class GoProcess {
     const { maxConcurrentCalls } = this.options;
     const frames = this.cancels;
     this.cancels = [];
-    for (const [call, { meta, body, deadline }] of this.queue) {
-      if (this.running.size >= maxConcurrentCalls) break;
+    let batched = 0;
+    for (const [call, { meta, body, size, deadline }] of this.queue) {
+      // Go is behind with reading. 'drain' follows.
+      if (this.running.size >= maxConcurrentCalls || this.socket.writableNeedDrain) break;
+      if (batched > 0 && batched + size > MAX_BATCH_BYTES) {
+        this.flushSoon();
+        break;
+      }
       const timeoutMs = Math.ceil(deadline - performance.now());
       if (timeoutMs <= 0) {
         this.cancel(call, new GoTimeoutException());
         continue;
       }
-      this.queue.delete(call);
+      this.dequeue(call);
       this.running.add(call);
+      batched += size;
       frames.push(encodeCall(call, meta, timeoutMs, body.length), body);
     }
     if (frames.length > 0) this.socket.write(Buffer.concat(frames));
-    if (this.abandoned === maxConcurrentCalls) this.startStuckTimer();
+    const full = this.running.size === maxConcurrentCalls || this.socket.writableNeedDrain;
+    if (full && this.abandoned > 0 && this.abandoned === this.running.size) this.startStuckTimer();
   }
 
   private onFrame(number: number, meta: Buffer, body: Buffer): void {
@@ -258,8 +300,7 @@ export class GoProcess {
     if (meta.length > 0 && this.running.delete(number)) {
       if (!call) {
         this.abandoned--;
-        this.stuck = false;
-        this.stopStuckTimer();
+        this.unstick();
       }
       if (this.queue.size > 0) this.flushSoon();
     }
@@ -286,12 +327,19 @@ export class GoProcess {
     const call = this.calls.get(number);
     if (!call) return;
     this.remove(number, call);
-    if (!this.queue.delete(number) && this.running.has(number)) {
+    if (!this.dequeue(number) && this.running.has(number)) {
       this.cancels.push(encodeCancel(number));
       this.abandoned++;
       this.flushSoon();
     }
     call.reject(reason);
+  }
+
+  private dequeue(number: number): boolean {
+    this.queuedBytes -= this.queue.get(number)?.size ?? 0;
+    const wasQueued = this.queue.delete(number);
+    if (this.queue.size === 0) this.overloaded = false;
+    return wasQueued;
   }
 
   private startStuckTimer(): void {
@@ -305,11 +353,18 @@ export class GoProcess {
         this.stopStuckTimer();
         this.stuck = true;
         this.logger.error(
-          'Go routes cannot run: handlers that ignore r.Context() have taken every place',
+          this.socket.writableNeedDrain
+            ? 'Go routes cannot run: the Go process does not read its calls'
+            : 'Go routes cannot run: handlers that ignore r.Context() have taken every place',
         );
       });
     }, STUCK_TICK_MS);
     this.stuckTimer = timer;
+  }
+
+  private unstick(): void {
+    this.stuck = false;
+    this.stopStuckTimer();
   }
 
   private stopStuckTimer(): void {
@@ -319,6 +374,7 @@ export class GoProcess {
 
   private rejectAll(reason: () => Error): void {
     this.queue.clear();
+    this.queuedBytes = 0;
     for (const [number, call] of this.calls) {
       this.remove(number, call);
       call.reject(reason());

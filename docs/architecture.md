@@ -73,6 +73,11 @@ Each side checks the lengths in a frame before it sets memory aside. Go refuses 
 large and keeps going. If Node.js receives something that cannot be a frame, the running calls get
 502 and the process is replaced.
 
+Calls wait in Node.js until there is a place in `maxConcurrentCalls`. They also wait while the socket
+is full, so a process that stops reading does not make Node.js buffer more and more. Cancellations
+are still written then: each is 12 bytes, and there is at most one per running call. How many calls
+and bytes may wait is limited by `maxQueuedCalls` and `maxQueuedBytes`.
+
 Any incompatible change to this must increase the protocol version in both `src/protocol.ts` and
 `internal/bridge/server.go`.
 
@@ -98,6 +103,11 @@ Any incompatible change to this must increase the protocol version in both `src/
   there after `shutdownGraceMs`.
 
 ## Decisions
+
+**A full queue refuses instead of waiting.** The TypeScript routes share their memory and event loop
+with the bridge. Without a limit, a slow Go route would let waiting bodies pile up until those routes
+suffer too. A call that is larger than `maxQueuedBytes` can still wait if it is the only one, so that
+this option never forbids a body that `maxRequestBytes` allows.
 
 **A method-level interceptor, not a global one.** `@GoHandler()` adds its own interceptor to the
 method. Global and controller interceptors run around it, TypeScript routes have no extra step, and
