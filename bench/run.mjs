@@ -207,6 +207,7 @@ const environment = {
   duration,
   warmup,
   loadGenerator: 'bench/go/load, on the same machine',
+  latencies: 'of all requests, failed ones as the slowest',
 };
 
 const median = (list) => list.toSorted((a, b) => a - b)[Math.floor(list.length / 2)];

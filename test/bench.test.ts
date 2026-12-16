@@ -24,6 +24,20 @@ describe('benchmark report', () => {
     assert.ok(row.includes('heavy p95 ms: 900'), row.join(', '));
   });
 
+  it('says so if a latency fell on a failed request', async () => {
+    const trial = (p95: number | null) => ({ ...sample, p95, heavy: { ...sample, p95: null } });
+    const row = await table([trial(2), trial(null), trial(4)]);
+    assert.ok(row.includes('p95 ms: 4.00 (2.00–failed)'), row.join(', '));
+    assert.ok(row.includes('heavy p95 ms: failed (failed–failed)'), row.join(', '));
+  });
+
+  it('says which requests the latencies cover', async () => {
+    const { toMarkdown } = await import(pathToFileURL(join(ROOT, 'bench/report.mjs')).href);
+    const text = (environment: object) => toMarkdown({ environment, cells: [] }) as string;
+    assert.match(text({ latencies: 'of all requests' }), /Failed requests count as the slowest/);
+    assert.match(text({}), /successful requests only/);
+  });
+
   it('does not invent the failures of a file that did not keep them', async () => {
     const row = await table([{ ...sample, heavyRps: 4 }]);
     assert.ok(row.includes('heavy req/s: 4.00'), row.join(', '));
