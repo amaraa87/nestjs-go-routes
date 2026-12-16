@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -276,6 +277,57 @@ func TestRunReportsReadyAndStopsWithStdin(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("did not stop")
+	}
+}
+
+// Calls keep coming while the parent closes stdin. None may start once run has
+// stopped waiting for them. Run with -race.
+func TestNoCallStartsAfterTheWait(t *testing.T) {
+	call := encode(requestMeta{ID: "x", Method: "GET", URL: "/"})
+	frame := binary.LittleEndian.AppendUint32(nil, 1)
+	frame = binary.LittleEndian.AppendUint32(frame, uint32(len(call)))
+	frame = append(binary.LittleEndian.AppendUint32(frame, 0), call...)
+	for range 50 {
+		fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parent, child := os.NewFile(uintptr(fds[0]), "parent"), os.NewFile(uintptr(fds[1]), "child")
+		stdinR, stdinW, _ := os.Pipe()
+		var returned, late atomic.Bool
+		var calls atomic.Int32
+		result := make(chan error, 1)
+		go func() {
+			err := run(map[string]http.HandlerFunc{"GET x": func(http.ResponseWriter, *http.Request) {
+				calls.Add(1)
+				if returned.Load() {
+					late.Store(true)
+				}
+			}}, stdinR, child)
+			returned.Store(true)
+			result <- err
+		}()
+		fmt.Fprintf(stdinW, `{"protocol":%d,"maxResponseBytes":9,"shutdownGraceMs":5000}`+"\n", protocolVersion)
+		go io.Copy(io.Discard, parent)
+		go func() {
+			for {
+				if _, err := parent.Write(bytes.Repeat(frame, 20)); err != nil {
+					return
+				}
+			}
+		}()
+		for calls.Load() == 0 {
+			time.Sleep(100 * time.Microsecond)
+		}
+		stdinW.Close()
+		if err := <-result; err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(2 * time.Millisecond)
+		parent.Close()
+		if late.Load() {
+			t.Fatal("a call started after run had returned")
+		}
 	}
 }
 

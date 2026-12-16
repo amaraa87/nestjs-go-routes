@@ -145,6 +145,7 @@ func run(handlers map[string]http.HandlerFunc, stdin io.Reader, socket *os.File)
 	case <-stdinClosed:
 	}
 
+	b.refuseCalls()
 	idle := make(chan struct{})
 	go func() {
 		b.running.Wait()
@@ -165,8 +166,9 @@ type bridge struct {
 	cfg      startConfig
 	running  sync.WaitGroup
 
-	mu      sync.Mutex
-	cancels map[uint32]context.CancelFunc
+	mu       sync.Mutex
+	cancels  map[uint32]context.CancelFunc
+	stopping bool
 
 	writers atomic.Int32 // goroutines that hold or wait for writeMu
 	writeMu sync.Mutex
@@ -180,6 +182,25 @@ func newBridge(handlers map[string]http.HandlerFunc, cfg startConfig, out io.Wri
 		cancels:  map[uint32]context.CancelFunc{},
 		out:      bufio.NewWriterSize(out, maxChunkBytes),
 	}
+}
+
+// admit counts a call as running, unless the bridge is stopping. Both happen
+// under the lock, so that no call can start while run waits for the last one.
+func (b *bridge) admit(id uint32, cancel context.CancelFunc) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.stopping {
+		return false
+	}
+	b.cancels[id] = cancel
+	b.running.Add(1)
+	return true
+}
+
+func (b *bridge) refuseCalls() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.stopping = true
 }
 
 // readFrames starts and cancels calls until the socket closes, which cancels
@@ -218,10 +239,12 @@ func (b *bridge) readFrames(socket io.Reader) error {
 			return err
 		}
 		callCtx, cancel := context.WithCancel(ctx)
-		b.mu.Lock()
-		b.cancels[id] = cancel
-		b.mu.Unlock()
-		b.running.Add(1)
+		if !b.admit(id, cancel) {
+			// Keep reading: the calls that still run can be cancelled. The parent
+			// has closed stdin, so it does not wait for an answer.
+			cancel()
+			continue
+		}
 		go func() {
 			replied := false
 			defer func() {
