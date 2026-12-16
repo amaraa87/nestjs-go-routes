@@ -94,7 +94,7 @@ Any incompatible change to this must increase the protocol version in both `src/
 - If the socket closes while the process lives on, the running calls get 503 and `isReady()` turns
   false at once. The process has `shutdownGraceMs` to stop by itself and is then killed. Its exit
   starts the usual restart.
-- Go stops when its standard input closes. The operating system closes it if Node dies, even with
+- Go stops when its standard input closes. From then on it starts no further calls. The operating system closes it if Node dies, even with
   `SIGKILL`, so no process is left behind.
 - Go ignores `SIGINT` and `SIGTERM`. Process managers often signal the whole group, and Node must be
   able to finish its requests first.
