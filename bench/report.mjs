@@ -4,11 +4,19 @@ import { readFileSync } from 'node:fs';
 const NAMES = { 'nest-ts': 'Nest, TypeScript', 'nest-go': 'Nest, Go route', 'pure-go': 'Go only' };
 
 const format = (n) =>
-  n >= 100 ? String(Math.round(n)) : n >= 10 ? n.toFixed(1) : n >= 1 ? n.toFixed(2) : n.toFixed(3);
+  n === Infinity
+    ? 'failed'
+    : n >= 100
+      ? String(Math.round(n))
+      : n >= 10
+        ? n.toFixed(1)
+        : n >= 1
+          ? n.toFixed(2)
+          : n.toFixed(3);
 
-/** Median, with the range over all trials. */
+/** Median, with the range over all trials. A latency that fell on a failed request is null. */
 function summary(samples, pick) {
-  const list = samples.map(pick).toSorted((a, b) => a - b);
+  const list = samples.map((s) => pick(s) ?? Infinity).toSorted((a, b) => a - b);
   const mid = format(list[Math.floor(list.length / 2)]);
   return list.length === 1 ? mid : `${mid} (${format(list[0])}–${format(list.at(-1))})`;
 }
@@ -61,7 +69,11 @@ const title = (c) =>
 export function toMarkdown({ environment, cells }) {
   const env = Object.entries(environment).map(([k, v]) => `| ${k} | ${v} |`);
   return [
-    'Each figure is the median over the trials, with the range in parentheses.',
+    'Each figure is the median over the trials, with the range in parentheses. Failed requests are the total of all trials. “–” means that there is no figure to compare.',
+    // Files from before failed requests counted do not have this entry.
+    environment.latencies
+      ? 'Failed requests count as the slowest. A latency that falls on one is shown as “failed”.'
+      : 'Latencies are those of successful requests only, so they are too low where requests failed.',
     ['| | |', '|---|---|', ...env].join('\n'),
     ...cells.map((c) => `### ${title(c)}\n\n${table(c)}`),
     '',

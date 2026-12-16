@@ -3,6 +3,7 @@
 // With -rate 0, -c workers send their next request as soon as the last one is
 // answered. With a rate, requests start on a fixed schedule and latency counts
 // from the scheduled start, so that a slow server cannot hide its own queue.
+// Requests that failed count as slower than every other one.
 package main
 
 import (
@@ -13,6 +14,7 @@ import (
 	"flag"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"sort"
@@ -109,31 +111,39 @@ func main() {
 	elapsed := time.Since(start)
 
 	var counts [3]int
-	var latencies []float64
+	var latencies []float64 // in milliseconds
 	for _, results := range perWorker {
 		for _, r := range results {
 			counts[r.outcome]++
+			latency := math.Inf(1)
 			if r.outcome == success {
-				latencies = append(latencies, float64(r.latency.Microseconds())/1000)
+				latency = float64(r.latency.Microseconds()) / 1000
 			}
+			latencies = append(latencies, latency)
 		}
 	}
 	sort.Float64s(latencies)
-	percentile := func(p float64) float64 {
-		if len(latencies) == 0 {
-			return 0
-		}
-		return latencies[min(int(p*float64(len(latencies))), len(latencies)-1)]
-	}
 	json.NewEncoder(os.Stdout).Encode(map[string]any{
 		"seconds":  elapsed.Seconds(),
 		"success":  counts[success],
 		"errors":   counts[failure],
 		"timeouts": counts[timeout],
 		"rps":      float64(counts[success]) / elapsed.Seconds(),
-		"p50":      percentile(0.50),
-		"p95":      percentile(0.95),
-		"p99":      percentile(0.99),
-		"max":      percentile(1),
+		"p50":      percentile(latencies, 0.50),
+		"p95":      percentile(latencies, 0.95),
+		"p99":      percentile(latencies, 0.99),
+		"max":      percentile(latencies, 1),
 	})
+}
+
+// percentile returns nil if it falls on a request that failed.
+func percentile(sorted []float64, p float64) any {
+	if len(sorted) == 0 {
+		return nil
+	}
+	latency := sorted[min(int(p*float64(len(sorted))), len(sorted)-1)]
+	if math.IsInf(latency, 1) {
+		return nil
+	}
+	return latency
 }

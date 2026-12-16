@@ -81,6 +81,8 @@ workload measures a small TypeScript route while the sieve keeps the server busy
 - CPU time is what the operating system reports for the server processes, Node.js and Go together.
   The load generator is not included.
 - At a fixed rate, latency counts from the moment a request was due, so a queue cannot hide.
+- Requests that fail count as the slowest ones. The results above are from before this was so: their
+  latencies are those of successful requests only.
 - The order of the servers rotates between trials.
 - The load generator runs on the same machine and competes for its cores. This matters most for
   `tiny` and for 50 clients.
