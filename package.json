@@ -1,6 +1,6 @@
 {
   "name": "nestjs-go-routes",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Write individual NestJS routes in Go. Keep your guards, routing and deployment.",
   "keywords": [
     "nestjs",

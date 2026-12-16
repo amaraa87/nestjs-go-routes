@@ -97,10 +97,11 @@ Any incompatible change to this must increase the protocol version in both `src/
 - If the socket closes while the process lives on, the running calls get 503 and `isReady()` turns
   false at once. The process has `shutdownGraceMs` to stop by itself and is then killed. Its exit
   starts the usual restart.
-- A process can live on without doing anything, for example when it is paused or out of memory. If Go
-  sends nothing for half a second after a call was given up, Node.js calls a handler that cannot
-  exist. A healthy process answers that even while its own handlers run on. After five seconds of
-  silence the process is killed, and its exit starts the usual restart.
+- A process can live on without doing anything, for example when it is paused or out of memory. While
+  a call that was given up has no answer, Node.js checks twice a second whether Go has sent anything,
+  and if not calls a handler that cannot exist. A healthy process answers that even while its own
+  handlers run on. After a second without an answer `isReady()` turns false. After five seconds the
+  process is killed and its exit starts the usual restart, unless no restart would follow.
 - Go stops when its standard input closes. From then on it starts no further calls. The operating system closes it if Node dies, even with
   `SIGKILL`, so no process is left behind.
 - Go ignores `SIGINT` and `SIGTERM`. Process managers often signal the whole group, and Node must be

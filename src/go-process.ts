@@ -31,12 +31,12 @@ const MAX_READY_BYTES = 1024 * 1024;
  */
 const STUCK_AFTER_TICKS = 5;
 const STUCK_TICK_MS = 50;
-/**
- * A process that is silent for so long after a call was given up hangs. Far more
- * than one needs whose handlers keep every processor busy. Also counted in ticks.
- */
+/** How often a process is watched that owes an answer. Also counted in ticks. */
+const WATCH_TICK_MS = 500;
+/** Two ticks after the probe, calls should no longer count on the process. */
+const SILENT_AFTER_TICKS = 3;
+/** Far more than a process needs whose handlers keep every processor busy. */
 const HUNG_AFTER_TICKS = 10;
-const HUNG_TICK_MS = 500;
 /** Calls are joined into one write up to this size. A larger call is written alone. */
 const MAX_BATCH_BYTES = 256 * 1024;
 
@@ -71,8 +71,11 @@ export class GoProcess {
   /** Whether no call can start, because of calls that ran past their deadline. */
   private stuck = false;
   private stuckTimer?: NodeJS.Timeout;
-  /** Runs from a call that was given up until Go sends anything. */
-  private hungTimer?: NodeJS.Timeout;
+  private watchTimer?: NodeJS.Timeout;
+  /** Ticks of the watch since Go last sent anything. */
+  private silentTicks = 0;
+  /** Called once when the process has not answered for seconds. */
+  onHung?: () => void;
   private readonly logger = new Logger('GoRoutes');
   readonly handlers: ReadonlySet<string>;
   private readonly calls = new Map<number, PendingCall>();
@@ -102,7 +105,7 @@ export class GoProcess {
     this.handlers = new Set(handlers);
     const reader = new FrameReader((call, meta, body) => this.onFrame(call, meta, body));
     socket.on('data', (chunk: Buffer) => {
-      this.stopHungTimer();
+      this.silentTicks = 0;
       try {
         reader.push(chunk);
       } catch (err) {
@@ -111,6 +114,7 @@ export class GoProcess {
         child.kill('SIGKILL');
         socket.destroy();
       }
+      if (this.abandoned === 0) this.stopWatch();
     });
     socket.on('drain', () => {
       this.unstick();
@@ -132,14 +136,19 @@ export class GoProcess {
     // Do not rely on end-of-file: a program that Go started could hold the other end.
     void exited.then(() => {
       this.stopStuckTimer();
-      this.stopHungTimer();
+      this.stopWatch();
       socket.destroy();
     });
   }
 
   /** Whether calls can be made and have a chance to run. */
   get usable(): boolean {
-    return !this.stuck && !this.socket.destroyed;
+    return !this.stuck && this.silentTicks < SILENT_AFTER_TICKS && !this.socket.destroyed;
+  }
+
+  /** For a process that cannot be asked to stop. Its exit is reported as usual. */
+  kill(): void {
+    this.child.kill('SIGKILL');
   }
 
   get pid(): number | undefined {
@@ -157,7 +166,7 @@ export class GoProcess {
       });
     } catch (err) {
       // Such as ENOEXEC. Others, such as ENOENT, are emitted as 'error'.
-      throw new Error(`${options.binary} could not be started: ${(err as Error).message}`);
+      throw startError(options, `it could not be started: ${(err as Error).message}`);
     }
     const exited = new Promise<string>((resolve) => {
       child.once('error', (err: NodeJS.ErrnoException) => {
@@ -165,14 +174,16 @@ export class GoProcess {
         if (child.pid !== undefined) return;
         resolve(
           err.code === 'ENOENT'
-            ? `${options.binary} does not exist. Build it with "nestjs-go-routes build --out ${relative('', options.binary)}".`
-            : `${options.binary} could not be started: ${err.message}`,
+            ? `it does not exist. Build it with "nestjs-go-routes build --out ${relative('', options.binary)}".`
+            : `it could not be started: ${err.message}`,
         );
       });
       child.once('exit', (code, signal) =>
         resolve(signal ? `it was killed by ${signal}` : `it exited with code ${code}`),
       );
     });
+    // Without free file descriptors Node.js makes no streams.
+    if (!(child.stdio as unknown)) throw startError(options, await exited);
     const stdin = child.stdin as Writable;
     const socket = child.stdio[3] as Socket;
     // A process that dies early breaks both; `exited` reports that.
@@ -189,7 +200,7 @@ export class GoProcess {
     stdin.write(`${JSON.stringify(config)}\n`);
 
     try {
-      const ready = await waitForReady(socket, exited, options.startupTimeoutMs);
+      const ready = await waitForReady(socket, exited, options);
       return new GoProcess(child, socket, ready.handlers, exited, options);
     } catch (err) {
       child.kill('SIGKILL');
@@ -234,7 +245,7 @@ export class GoProcess {
   async stop(): Promise<void> {
     this.stopping = true;
     this.stopStuckTimer();
-    this.stopHungTimer();
+    this.stopWatch();
     const timer = setTimeout(
       () => this.child.kill('SIGKILL'),
       Math.min(this.options.shutdownGraceMs, MAX_DELAY_MS),
@@ -350,7 +361,7 @@ export class GoProcess {
       this.cancels.push(encodeCancel(number));
       this.abandoned++;
       this.flushSoon();
-      this.startHungTimer();
+      this.startWatch();
     }
     call.reject(reason);
   }
@@ -393,29 +404,28 @@ export class GoProcess {
   }
 
   /**
-   * Go answers a cancelled call at once, unless its handler ignores that. The
-   * probe tells such a process from one that hangs, and is rarely needed.
+   * Watches for a process that hangs, from a call that was given up until Go has
+   * answered every such call. A healthy process answers the probe even while its
+   * handlers ignore their cancellation.
    */
-  private startHungTimer(): void {
-    if (this.hungTimer || this.stopping) return;
-    let ticks = 0;
+  private startWatch(): void {
+    if (this.watchTimer || this.stopping) return;
     const timer = setInterval(() => {
-      if (++ticks === 1 && !this.socket.destroyed) this.socket.write(encodeProbe(this.nextCall()));
-      if (ticks < HUNG_AFTER_TICKS) return;
-      // After the replies that have arrived, which stop this timer.
+      // After the replies that have arrived.
       setImmediate(() => {
-        if (this.hungTimer !== timer) return;
-        this.stopHungTimer();
-        this.logger.error(`Killing Go process ${this.pid}: it does not answer`);
-        this.child.kill('SIGKILL');
+        if (this.watchTimer !== timer || this.socket.destroyed) return;
+        this.silentTicks++;
+        if (this.silentTicks === 1) this.socket.write(encodeProbe(this.nextCall()));
+        if (this.silentTicks === HUNG_AFTER_TICKS) this.onHung?.();
       });
-    }, HUNG_TICK_MS);
-    this.hungTimer = timer;
+    }, WATCH_TICK_MS);
+    this.watchTimer = timer;
   }
 
-  private stopHungTimer(): void {
-    clearInterval(this.hungTimer);
-    this.hungTimer = undefined;
+  private stopWatch(): void {
+    clearInterval(this.watchTimer);
+    this.watchTimer = undefined;
+    this.silentTicks = 0;
   }
 
   private rejectAll(reason: () => Error): void {
@@ -435,11 +445,15 @@ export class GoProcess {
   }
 }
 
+const startError = (options: ResolvedOptions, reason: string) =>
+  new Error(`The Go process ${options.binary} failed to start: ${reason}`);
+
 async function waitForReady(
   socket: Socket,
   exited: Promise<string>,
-  timeoutMs: number,
+  options: ResolvedOptions,
 ): Promise<ReadyMessage> {
+  const timeoutMs = options.startupTimeoutMs;
   let timer: NodeJS.Timeout | undefined;
   let onData: ((chunk: Buffer) => void) | undefined;
   try {
@@ -453,7 +467,7 @@ async function waitForReady(
         else if (text.length > MAX_READY_BYTES) reject(new Error('Its manifest is too large.'));
       };
       socket.on('data', onData);
-      void exited.then((reason) => reject(new Error(`Go process failed to start: ${reason}`)));
+      void exited.then((reason) => reject(startError(options, reason)));
       timer = setTimeout(
         () => reject(new Error(`Go process was not ready within ${timeoutMs} ms.`)),
         timeoutMs,

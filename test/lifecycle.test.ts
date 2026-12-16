@@ -577,6 +577,8 @@ describe('lifecycle', () => {
       await assert.rejects(go.invoke({ handler: 'count', method: 'GET', timeoutMs: 100 }), {
         status: 504,
       });
+      await until(() => !go.isReady(), 'it does not count as ready', 2_500);
+      assert.equal(isAlive(pid), true);
       await until(() => !isAlive(pid), 'the hanging process is gone', 8_000);
       await until(() => go.isReady(), 'a new process is ready');
       assert.equal((await call(t.port, '/count')).status, 200);
@@ -597,6 +599,64 @@ describe('lifecycle', () => {
       await new Promise((r) => setTimeout(r, 6_000));
       assert.equal(await pidOf(t.port), pid);
     } finally {
+      await t.close();
+    }
+  });
+
+  it('replaces a process that hangs later, while such handlers have every place', async () => {
+    const t = await startApp({ controllers }, { maxConcurrentCalls: 1 });
+    const go = t.app.get(GoClient, { strict: false });
+    const pid = await pidOf(t.port);
+    try {
+      const busy = { handler: 'busy', method: 'GET', url: '/busy?ms=60000', timeoutMs: 50 };
+      await assert.rejects(go.invoke(busy as Parameters<typeof go.invoke>[0]), { status: 504 });
+      // It has answered a probe by now, and no call can reach it any more.
+      await new Promise((r) => setTimeout(r, 1_200));
+      process.kill(pid, 'SIGSTOP');
+      await until(() => !isAlive(pid), 'the hanging process is gone', 8_000);
+      await until(() => go.isReady(), 'a new process is ready');
+    } finally {
+      await t.close();
+    }
+  });
+
+  it('does not watch a process that owes nothing', async () => {
+    const t = await startApp({ controllers });
+    const go = t.app.get(GoClient, { strict: false });
+    const pid = await pidOf(t.port);
+    try {
+      const busy = { handler: 'busy', method: 'GET', url: '/busy?ms=300', timeoutMs: 50 };
+      await assert.rejects(go.invoke(busy as Parameters<typeof go.invoke>[0]), { status: 504 });
+      await new Promise((r) => setTimeout(r, 1_200));
+      process.kill(pid, 'SIGSTOP');
+      await new Promise((r) => setTimeout(r, 2_500));
+      assert.equal(go.isReady(), true);
+    } finally {
+      process.kill(pid, 'SIGCONT');
+      await t.close();
+    }
+  });
+
+  it('waits for a process that hangs if none would follow it', async () => {
+    const restart = { maxAttempts: 1, initialDelayMs: 10, retryAfterMs: false } as const;
+    const t = await startApp({ controllers }, { restart });
+    const go = t.app.get(GoClient, { strict: false });
+    const first = await pidOf(t.port);
+    process.kill(first, 'SIGKILL');
+    await until(() => !isAlive(first) && go.isReady(), 'its only restart');
+    const pid = await pidOf(t.port);
+    try {
+      logs.length = 0;
+      process.kill(pid, 'SIGSTOP');
+      await assert.rejects(go.invoke({ handler: 'count', method: 'GET', timeoutMs: 50 }), {
+        status: 504,
+      });
+      await until(() => logs.some((l) => l.includes('does not answer')), 'it is noticed', 8_000);
+      process.kill(pid, 'SIGCONT');
+      await until(() => go.isReady(), 'it answers again');
+      assert.equal(await pidOf(t.port), pid);
+    } finally {
+      process.kill(pid, 'SIGCONT');
       await t.close();
     }
   });
@@ -704,10 +764,10 @@ describe('startup failures', () => {
     const binary = join(mkdtempSync(join(tmpdir(), 'go-routes-')), 'app');
     writeFileSync(binary, Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0, 1, 2, 3]));
     chmodSync(binary, 0o644);
-    await fails({ binary }, /go-routes-.*app could not be started/);
+    await fails({ binary }, /go-routes-.*app failed to start: it could not be started/);
     // Linux with glibc tries such a file as a shell script first.
     chmodSync(binary, 0o755);
-    await fails({ binary }, /go-routes-.*app could not be started|exited with code 12[67]/);
+    await fails({ binary }, /go-routes-.*app failed to start: it (could not|exited with code 12)/);
   });
   it('reports an executable that exits', () =>
     fails({ binary: script('exit 7') }, /exited with code 7/));
@@ -724,8 +784,8 @@ describe('startup failures', () => {
   it('starts without Go if it is not required, and uses it as soon as it works', async () => {
     const binary = join(mkdtempSync(join(tmpdir(), 'go-routes-')), 'app');
     logs.length = 0;
-    const restart = { initialDelayMs: 50 };
-    const t = await startApp({ controllers }, { binary, required: false, restart });
+    const restart = { initialDelayMs: 1_000 };
+    const t = await startApp({ controllers }, { binary, required: false, restart, watch: true });
     const go = t.app.get(GoClient, { strict: false });
     try {
       assert.ok(
@@ -734,6 +794,8 @@ describe('startup failures', () => {
       );
       assert.equal(go.isReady(), false);
       assert.equal((await call(t.port, '/count')).status, 503);
+      copyFileSync(script('exit 1'), binary);
+      await until(() => logs.some((l) => l.includes('Still without Go')), 'a bad one is tried');
       copyFileSync(fixtureBinary(), binary);
       await until(() => go.isReady(), 'Go is there');
       assert.equal((await call(t.port, '/count')).status, 200);
