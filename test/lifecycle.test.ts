@@ -247,8 +247,52 @@ describe('lifecycle', () => {
     }
   });
 
+  it('replaces a process that closed its socket but lives on, once', async () => {
+    // The first one closes it after a moment. The next one is the real executable.
+    const flag = join(mkdtempSync(join(tmpdir(), 'go-routes-')), 'started');
+    const binary = script(
+      [
+        `[ -e '${flag}' ] && exec '${fixtureBinary()}'`,
+        `touch '${flag}'`,
+        `echo '{"protocol":${PROTOCOL_VERSION},"handlers":["GET count"]}' >&3`,
+        'sleep 0.3',
+        'exec 3>&-',
+        'exec sleep 600',
+      ].join('\n'),
+    );
+    const t = await startApp(
+      {},
+      { binary, restart: { initialDelayMs: 100 }, shutdownGraceMs: 300 },
+    );
+    const go = t.app.get(GoClient, { strict: false });
+    const first = (go as any).supervisor.current.pid;
+    const count = () => go.invoke({ handler: 'count', method: 'GET' });
+    logs.length = 0;
+    try {
+      assert.equal(go.isReady(), true);
+      const asked = Date.now();
+      await assert.rejects(count(), { status: 503 });
+      assert.ok(Date.now() - asked < 2_000);
+      assert.equal(go.isReady(), false);
+      await assert.rejects(count(), { status: 503 });
+      await until(() => !isAlive(first), 'the first process is gone');
+      await until(() => go.isReady(), 'another process is up');
+      assert.equal((await count()).status, 200);
+      await new Promise((r) => setTimeout(r, 300));
+    } finally {
+      await t.close();
+    }
+    // Nothing was started for the close of the second one, which was asked to stop.
+    assert.equal(logs.filter((l) => l.includes('is ready with')).length, 1, logs.join('\n'));
+    assert.equal(logs.filter((l) => l.includes('stopped unexpectedly')).length, 1);
+  });
+
   it('answers 503 after a crash, then restarts with backoff', async () => {
-    const t = await startApp({ controllers }, { restart: { initialDelayMs: 300 } });
+    const t = await startApp(
+      { controllers },
+      { restart: { initialDelayMs: 300 }, shutdownGraceMs: 100 },
+    );
+    logs.length = 0;
     try {
       const client = t.app.get(GoClient, { strict: false });
       const pid = await pidOf(t.port);
@@ -259,6 +303,8 @@ describe('lifecycle', () => {
       assert.equal((await call(t.port, '/count')).status, 503);
       await until(() => client.isReady(), 'the process is back');
       assert.notEqual(await pidOf(t.port), pid);
+      // It took its socket along, so there was nothing left to kill.
+      assert.ok(!logs.some((l) => l.includes('Killing')), logs.join('\n'));
     } finally {
       await t.close();
     }
