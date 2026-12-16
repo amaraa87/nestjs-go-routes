@@ -651,12 +651,24 @@ describe('lifecycle', () => {
       await assert.rejects(go.invoke({ handler: 'count', method: 'GET', timeoutMs: 50 }), {
         status: 504,
       });
-      await until(() => logs.some((l) => l.includes('does not answer')), 'it is noticed', 8_000);
+      const noticed = () => logs.filter((l) => l.includes('does not answer')).length;
+      await until(() => noticed() > 0, 'it is noticed', 8_000);
+      await new Promise((r) => setTimeout(r, 1_200));
+      assert.equal(noticed(), 1);
       process.kill(pid, 'SIGCONT');
       await until(() => go.isReady(), 'it answers again');
       assert.equal(await pidOf(t.port), pid);
+
+      process.kill(pid, 'SIGSTOP');
+      await assert.rejects(go.invoke({ handler: 'count', method: 'GET', timeoutMs: 50 }), {
+        status: 504,
+      });
+      await until(() => noticed() === 2, 'it is noticed again', 8_000);
+      // As a minute after the last start: a restart is possible again.
+      (go as unknown as { supervisor: { failures: number } }).supervisor.failures = 0;
+      await until(() => !isAlive(pid) && go.isReady(), 'it is replaced');
     } finally {
-      process.kill(pid, 'SIGCONT');
+      if (isAlive(pid)) process.kill(pid, 'SIGCONT');
       await t.close();
     }
   });
@@ -799,6 +811,24 @@ describe('startup failures', () => {
       copyFileSync(fixtureBinary(), binary);
       await until(() => go.isReady(), 'Go is there');
       assert.equal((await call(t.port, '/count')).status, 200);
+    } finally {
+      await t.close();
+    }
+  });
+
+  it('forgets a planned restart when a rebuild was faster', async () => {
+    const binary = join(mkdtempSync(join(tmpdir(), 'go-routes-')), 'app');
+    const restart = { initialDelayMs: 1_000 };
+    const t = await startApp({ controllers }, { binary, required: false, restart, watch: true });
+    const go = t.app.get(GoClient, { strict: false });
+    try {
+      copyFileSync(fixtureBinary(), binary);
+      await until(() => go.isReady(), 'the rebuilt one is there');
+      const killed = performance.now();
+      process.kill(await pidOf(t.port), 'SIGKILL');
+      await until(() => !go.isReady(), 'it is gone');
+      await until(() => go.isReady(), 'its own restart');
+      assert.ok(performance.now() - killed > 1_900, 'not after the delay of the second failure');
     } finally {
       await t.close();
     }

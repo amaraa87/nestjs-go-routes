@@ -70,7 +70,7 @@ export class Supervisor {
     }
     const previous = this.process;
     this.process = next;
-    next.onHung = () => this.onHung(next);
+    next.onHung = (first) => this.onHung(next, first);
     void next.exited.then((reason) => this.onExit(next, reason));
     clearTimeout(this.stableTimer);
     this.stableTimer = setTimeout(() => (this.failures = 0), STABLE_AFTER_MS);
@@ -82,16 +82,21 @@ export class Supervisor {
     }
   }
 
-  private onHung(hung: GoProcess): void {
-    // Without a restart it is better to wait: it may have been paused.
+  private onHung(hung: GoProcess, first: boolean): void {
+    // Without a restart it is better to wait: it may have been paused. One can
+    // become possible meanwhile, because `failures` is forgotten after a minute.
     const { restart } = this.options;
     const replace =
       this.process !== hung ||
       (restart && (restart.retryAfterMs !== false || this.failures < restart.maxAttempts));
-    this.logger.error(
-      `Go process ${hung.pid} does not answer. ${replace ? 'Killing it' : 'Go routes answer 503 or 504'}.`,
-    );
-    if (replace) hung.kill();
+    if (first || replace) {
+      this.logger.error(
+        `Go process ${hung.pid} does not answer. ${replace ? 'Killing it' : 'Go routes answer 503 or 504'}.`,
+      );
+    }
+    if (!replace) return;
+    hung.onHung = undefined;
+    hung.kill();
   }
 
   private onExit(exited: GoProcess, reason: string): void {
@@ -107,6 +112,8 @@ export class Supervisor {
   private scheduleRestart(): void {
     const { restart } = this.options;
     if (!restart || this.stopped) return;
+    // One can be planned already, if a watched rebuild was faster than it.
+    clearTimeout(this.restartTimer);
     const { maxAttempts, initialDelayMs, retryAfterMs } = restart;
     let delay = Math.min(initialDelayMs * 2 ** this.failures, MAX_RESTART_DELAY_MS);
     if (this.failures >= maxAttempts) {
