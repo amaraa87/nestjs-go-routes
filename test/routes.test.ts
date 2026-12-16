@@ -273,6 +273,41 @@ describe('routes', () => {
     assert.deepEqual([res.status, res.json.body], [201, '']);
   });
 
+  it('accepts an empty chunked POST, and refuses a body that nothing has parsed', async () => {
+    const send = (port: number, body: string, framing: object) =>
+      call(port, '/echo', {
+        method: 'POST',
+        body,
+        headers: { 'content-type': 'application/json', ...framing },
+      });
+    const chunked = { 'transfer-encoding': 'chunked' };
+    const full = await send(t.port, '{"a":1}', chunked);
+    assert.deepEqual([full.status, full.json.body], [201, '{"a":1}']);
+    assert.equal((await send(t.port, '', chunked)).status, 201);
+
+    const controllers = [PlainController];
+    for (const forwardRawBody of [false, true]) {
+      const raw = await startApp({ controllers }, { forwardRawBody }, undefined, {
+        rawBody: forwardRawBody,
+      });
+      const unparsed = await startApp({ controllers }, { forwardRawBody }, undefined, {
+        bodyParser: false,
+      });
+      try {
+        assert.equal((await send(raw.port, '', chunked)).status, 201);
+        assert.equal((await send(raw.port, '{"a":1}', chunked)).json.body, '{"a":1}');
+        for (const framing of [chunked, { 'content-length': 7 }]) {
+          const res = await send(unparsed.port, '{"a":1}', framing);
+          assert.equal(res.status, 500, `${JSON.stringify(framing)}: ${res.text}`);
+        }
+        assert.equal((await call(unparsed.port, '/echo', { method: 'POST' })).status, 201);
+      } finally {
+        await raw.close();
+        await unparsed.close();
+      }
+    }
+  });
+
   it('prefers an explicit Go status over @HttpCode() and the default', async () => {
     for (const code of [200, 201, 400, 404, 409, 422, 500, 503]) {
       const get = await call(t.port, `/status?code=${code}`);
