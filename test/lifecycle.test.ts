@@ -702,11 +702,12 @@ describe('startup failures', () => {
     ));
   it('names an executable that cannot run', async () => {
     const binary = join(mkdtempSync(join(tmpdir(), 'go-routes-')), 'app');
-    for (const mode of [0o644, 0o755]) {
-      writeFileSync(binary, Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0, 1, 2, 3]));
-      chmodSync(binary, mode);
-      await fails({ binary }, /go-routes-.*app could not be started/);
-    }
+    writeFileSync(binary, Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0, 1, 2, 3]));
+    chmodSync(binary, 0o644);
+    await fails({ binary }, /go-routes-.*app could not be started/);
+    // Linux with glibc tries such a file as a shell script first.
+    chmodSync(binary, 0o755);
+    await fails({ binary }, /go-routes-.*app could not be started|exited with code 12[67]/);
   });
   it('reports an executable that exits', () =>
     fails({ binary: script('exit 7') }, /exited with code 7/));
