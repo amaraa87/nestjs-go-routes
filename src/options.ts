@@ -23,6 +23,13 @@ export interface GoRoutesOptions {
    * that keeps running after its deadline still counts. Default 128.
    */
   maxConcurrentCalls?: number;
+  /** Calls that may wait for a place. Further calls are rejected with 503. Default 1024. */
+  maxQueuedCalls?: number;
+  /**
+   * Bytes that waiting calls may hold together. A call that would exceed this is
+   * rejected with 503, unless no other call waits. Default 64 MiB.
+   */
+  maxQueuedBytes?: number;
   /**
    * Send the bytes the client sent instead of serializing the body that Nest
    * parsed. It keeps integers above 2^53 intact, but changes that middleware
@@ -62,6 +69,8 @@ export interface ResolvedOptions {
   maxRequestBytes: number;
   maxResponseBytes: number;
   maxConcurrentCalls: number;
+  maxQueuedCalls: number;
+  maxQueuedBytes: number;
   forwardRawBody: boolean;
   requestHeaders: readonly string[];
   responseHeaders: ReadonlySet<string>;
@@ -143,6 +152,8 @@ const OPTION_NAMES: Record<keyof GoRoutesOptions, true> = {
   maxRequestBytes: true,
   maxResponseBytes: true,
   maxConcurrentCalls: true,
+  maxQueuedCalls: true,
+  maxQueuedBytes: true,
   forwardRawBody: true,
   forwardRequestHeaders: true,
   forwardResponseHeaders: true,
@@ -171,6 +182,8 @@ export function resolveOptions(options: GoRoutesOptions): ResolvedOptions {
     maxRequestBytes: positive('maxRequestBytes', options.maxRequestBytes, 1024 * 1024),
     maxResponseBytes: positive('maxResponseBytes', options.maxResponseBytes, 4 * 1024 * 1024),
     maxConcurrentCalls: positive('maxConcurrentCalls', options.maxConcurrentCalls, 128),
+    maxQueuedCalls: positive('maxQueuedCalls', options.maxQueuedCalls, 1024),
+    maxQueuedBytes: positive('maxQueuedBytes', options.maxQueuedBytes, 64 * 1024 * 1024),
     forwardRawBody: options.forwardRawBody ?? false,
     requestHeaders: headerList(DEFAULT_REQUEST_HEADERS, options.forwardRequestHeaders),
     responseHeaders: new Set(headerList(DEFAULT_RESPONSE_HEADERS, options.forwardResponseHeaders)),

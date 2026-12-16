@@ -9,6 +9,7 @@ import { validateHeaderValue } from 'node:http';
 import {
   GoBadResponseException,
   GoCallAbortedException,
+  GoOverloadedException,
   GoTimeoutException,
   GoUnavailableException,
 } from './errors.js';
@@ -71,7 +72,7 @@ export class GoClient {
 
   /**
    * Whether a Go process is up and can take calls. Use it in a readiness check.
-   * It is false while handlers that ran past their deadline take every place.
+   * It is false while calls that ran past their deadline take every place.
    */
   isReady(): boolean {
     return this.supervisor.current?.usable ?? false;
@@ -128,7 +129,12 @@ export class GoClient {
       );
     } catch (err) {
       // A client that went away and metadata that cannot be sent are no failure of Go.
-      if (err instanceof HttpException && !(err instanceof GoCallAbortedException)) {
+      // The process has reported an overload itself, once for all calls.
+      if (
+        err instanceof HttpException &&
+        !(err instanceof GoCallAbortedException) &&
+        !(err instanceof GoOverloadedException)
+      ) {
         this.logger.error(`Call to Go handler "${key}" failed: ${err.message}`);
       }
       throw err;

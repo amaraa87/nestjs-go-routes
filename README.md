@@ -146,7 +146,8 @@ async forecast(@Body() dto: ForecastDto, @Req() req: AuthenticatedRequest) {
 
 `invoke()` resolves for every status that the handler chose, so check `result.status`. It throws an
 `HttpException` in the cases under [Failures](#failures). After a 499, 500, 502, 503 or 504 the
-handler may already have done its work, so do not simply call it again. An unknown handler ID throws a plain
+handler may already have done its work, so do not simply call it again. Only a `GoOverloadedException`
+(503) says for certain that it never ran. An unknown handler ID throws a plain
 `Error`, and only when it is called: the check at startup covers `@GoHandler()` routes alone.
 
 ## What a Go handler receives
@@ -207,6 +208,7 @@ and Go cannot inject Nest providers.
 | Handler panicked                                            | 500         |
 | Response is too large, invalid JSON, or an unsupported type | 502         |
 | Go process is down                                          | 503         |
+| Too many calls wait for a place: see `maxQueuedCalls`       | 503         |
 | Handler took longer than `timeoutMs`                        | 504         |
 | Client disconnected, or the `signal` of `invoke()` aborted  | 499         |
 
@@ -215,8 +217,8 @@ started again, up to five times with increasing delays.
 
 Pass `r.Context()` to everything that can block. A handler that ignores it keeps running after the
 504 and keeps its place in `maxConcurrentCalls`. `GoClient.isReady()`, for use in a readiness check,
-is false while the process is down or has lost its connection, and while such handlers have taken
-every place.
+is false while the process is down, has lost its connection or reads nothing, and while such handlers
+have taken every place.
 
 ## Options
 
@@ -229,6 +231,8 @@ every place.
 | `maxRequestBytes`        | 1 MiB          | Express has its own limit too, 100 kB by default                  |
 | `maxResponseBytes`       | 4 MiB          |                                                                   |
 | `maxConcurrentCalls`     | 128            | Handlers that run at once. Further calls wait                     |
+| `maxQueuedCalls`         | 1024           | Calls that may wait. Further calls get 503 at once                |
+| `maxQueuedBytes`         | 64 MiB         | What waiting calls may hold together, in the memory of Node.js    |
 | `identity`               | none           | What `@GoHandler()` routes tell Go about the caller. May be async |
 | `forwardRequestHeaders`  | `[]`           | More request headers for Go                                       |
 | `forwardResponseHeaders` | `[]`           | More response headers for clients, such as `Set-Cookie`           |

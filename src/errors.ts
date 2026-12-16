@@ -14,6 +14,13 @@ export class GoUnavailableException extends ServiceUnavailableException {
   }
 }
 
+/** Too many calls wait for a place already, so this one was not made. Status 503. */
+export class GoOverloadedException extends ServiceUnavailableException {
+  constructor() {
+    super('The service is temporarily overloaded');
+  }
+}
+
 /** Go answered with something the bridge cannot pass on. Status 502. */
 export class GoBadResponseException extends BadGatewayException {
   constructor() {
