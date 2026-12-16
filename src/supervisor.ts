@@ -70,6 +70,7 @@ export class Supervisor {
     }
     const previous = this.process;
     this.process = next;
+    next.onHung = () => this.onHung(next);
     void next.exited.then((reason) => this.onExit(next, reason));
     clearTimeout(this.stableTimer);
     this.stableTimer = setTimeout(() => (this.failures = 0), STABLE_AFTER_MS);
@@ -79,6 +80,18 @@ export class Supervisor {
       const drained = previous.stop().finally(() => this.draining.delete(drained));
       this.draining.add(drained);
     }
+  }
+
+  private onHung(hung: GoProcess): void {
+    // Without a restart it is better to wait: it may have been paused.
+    const { restart } = this.options;
+    const replace =
+      this.process !== hung ||
+      (restart && (restart.retryAfterMs !== false || this.failures < restart.maxAttempts));
+    this.logger.error(
+      `Go process ${hung.pid} does not answer. ${replace ? 'Killing it' : 'Go routes answer 503 or 504'}.`,
+    );
+    if (replace) hung.kill();
   }
 
   private onExit(exited: GoProcess, reason: string): void {
@@ -125,7 +138,9 @@ export class Supervisor {
     this.watcher = (now, before) => {
       if (now.mtimeMs === 0 || (now.mtimeMs === before.mtimeMs && now.ino === before.ino)) return;
       this.enqueue(() => this.swap()).catch((err: Error) =>
-        this.logger.error(`Keeping the previous Go process: ${err.message}`),
+        this.logger.error(
+          `${this.process ? 'Keeping the previous Go process' : 'Still without Go'}: ${err.message}`,
+        ),
       );
     };
     watchFile(this.options.binary, { interval: 250, persistent: false }, this.watcher);
