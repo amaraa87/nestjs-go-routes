@@ -44,6 +44,9 @@ Your Go module gets no new dependency, and no version to keep in step with the n
    then on, this socket carries frames.
 4. Check that each route has its handler. If not, startup fails.
 
+With `required: false`, a failure in steps 2 to 4 is logged, and the same steps are tried again like
+after a crash. What step 1 finds still stops the application, because it would never go away.
+
 ## One call
 
 Both sides send frames. All numbers are little-endian:
@@ -94,6 +97,10 @@ Any incompatible change to this must increase the protocol version in both `src/
 - If the socket closes while the process lives on, the running calls get 503 and `isReady()` turns
   false at once. The process has `shutdownGraceMs` to stop by itself and is then killed. Its exit
   starts the usual restart.
+- A process can live on without doing anything, for example when it is paused or out of memory. If Go
+  sends nothing for half a second after a call was given up, Node.js calls a handler that cannot
+  exist. A healthy process answers that even while its own handlers run on. After five seconds of
+  silence the process is killed, and its exit starts the usual restart.
 - Go stops when its standard input closes. From then on it starts no further calls. The operating system closes it if Node dies, even with
   `SIGKILL`, so no process is left behind.
 - Go ignores `SIGINT` and `SIGTERM`. Process managers often signal the whole group, and Node must be

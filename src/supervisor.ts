@@ -31,7 +31,13 @@ export class Supervisor {
   }
 
   async start(): Promise<void> {
-    await this.enqueue(() => this.swap());
+    try {
+      await this.enqueue(() => this.swap());
+    } catch (err) {
+      if (this.options.required) throw err;
+      this.logger.error(`Starting without Go, its routes answer 503: ${(err as Error).message}`);
+      this.scheduleRestart();
+    }
     if (this.options.watch && !this.stopped) this.watchBinary();
   }
 
@@ -88,11 +94,19 @@ export class Supervisor {
   private scheduleRestart(): void {
     const { restart } = this.options;
     if (!restart || this.stopped) return;
-    if (this.failures >= restart.maxAttempts) {
-      this.logger.error(`Gave up after ${this.failures} restart(s). Go routes answer 503.`);
-      return;
+    const { maxAttempts, initialDelayMs, retryAfterMs } = restart;
+    let delay = Math.min(initialDelayMs * 2 ** this.failures, MAX_RESTART_DELAY_MS);
+    if (this.failures >= maxAttempts) {
+      const what = `after ${maxAttempts} restart(s). Go routes answer 503.`;
+      if (retryAfterMs === false) {
+        this.logger.error(`Gave up ${what}`);
+        return;
+      }
+      if (this.failures === maxAttempts) {
+        this.logger.error(`Still down ${what} Trying again every ${retryAfterMs} ms.`);
+      }
+      delay = retryAfterMs;
     }
-    const delay = Math.min(restart.initialDelayMs * 2 ** this.failures, MAX_RESTART_DELAY_MS);
     this.failures++;
     this.restartTimer = setTimeout(() => {
       this.enqueue(async () => {
