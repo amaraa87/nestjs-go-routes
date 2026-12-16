@@ -138,13 +138,9 @@ function readBody(req: HttpRequest, raw: boolean): { body?: unknown; rawBody?: B
   if (mediaType !== 'application/json') {
     throw new UnsupportedMediaTypeException('This route only accepts application/json');
   }
+  // The parser of Express sets a body even if a chunked request turns out to be empty.
   if (req.body === undefined) {
-    // A chunked request may turn out to be empty. A body of known length was
-    // not parsed, which means that the application has no JSON body parser.
-    if (Number(length ?? 0) > 0) {
-      throw new InternalServerErrorException('The JSON body parser is disabled');
-    }
-    return {};
+    throw new InternalServerErrorException('The JSON body parser is disabled');
   }
   if (!raw) return { body: req.body };
   // Guards read the decoded body and Go reads these bytes, so both must use the
