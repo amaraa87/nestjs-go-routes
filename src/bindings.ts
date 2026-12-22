@@ -33,7 +33,8 @@ export function findBindings(discovery: DiscoveryService, scanner: MetadataScann
       const verbName = verb === undefined ? undefined : RequestMethod[verb];
       if (!GO_METHODS.some((m) => m === verbName)) {
         problems.push(
-          `${where}: @GoHandler() needs @Get() or @Post(), found ${verbName ?? 'none'}`,
+          `${where}: @GoHandler() needs @Get(), @Post(), @Put(), @Patch() or @Delete(), ` +
+            `found ${verbName ?? 'none'}`,
         );
         continue;
       }

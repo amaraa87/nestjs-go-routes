@@ -1,7 +1,8 @@
 // Keep in step with segment in internal/gen/gen.go.
 const HANDLER_ID = /^[a-z0-9][a-z0-9_-]*(\/[a-z0-9][a-z0-9_-]*)*$/;
 
-export const GO_METHODS = ['GET', 'POST'] as const;
+// Keep in step with supported in internal/gen/gen.go. GET handlers answer HEAD too.
+export const GO_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as const;
 export type GoMethod = (typeof GO_METHODS)[number];
 
 export function assertHandlerId(id: unknown): asserts id is string {

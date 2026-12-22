@@ -3,12 +3,15 @@ import type { ServerResponse } from 'node:http';
 import { after, before, describe, it } from 'node:test';
 import {
   Controller,
+  Delete,
   ForbiddenException,
   Get,
   HttpCode,
   Injectable,
   Module,
+  Patch,
   Post,
+  Put,
   UseGuards,
   UseInterceptors,
   type CallHandler,
@@ -76,6 +79,15 @@ class PlainController {
     return unbound();
   }
   @Post('echo') @GoHandler('echo') postEcho() {
+    return unbound();
+  }
+  @Put('echo') @GoHandler('echo') putEcho() {
+    return unbound();
+  }
+  @Patch('echo') @GoHandler('echo') patchEcho() {
+    return unbound();
+  }
+  @Delete('echo') @GoHandler('echo') deleteEcho() {
     return unbound();
   }
   @Get('items/:id/files/*rest') @GoHandler('items') items() {
@@ -209,6 +221,47 @@ describe('routes', () => {
     assert.equal(res.status, 201);
     assert.deepEqual(JSON.parse(res.json.body), { name: 'Бат', list: [1, null] });
     assert.deepEqual(res.json.headers['Content-Type'], ['application/json']);
+  });
+
+  it('serves PUT, PATCH and DELETE, with and without a body', async () => {
+    for (const method of ['PUT', 'PATCH', 'DELETE']) {
+      const full = await call(t.port, '/echo?id=1', {
+        method,
+        body: '{"name": "Бат"}',
+        headers: {
+          'content-type': 'application/json',
+          'content-length': Buffer.byteLength('{"name": "Бат"}'),
+        },
+      });
+      // 200 is the default of Nest for every method but POST.
+      assert.deepEqual([full.status, full.json.method], [200, method], full.text);
+      assert.deepEqual(JSON.parse(full.json.body), { name: 'Бат' });
+      assert.deepEqual(full.json.headers['Content-Type'], ['application/json']);
+
+      const empty = await call(t.port, '/echo', { method });
+      assert.deepEqual([empty.status, empty.json.body], [200, ''], method);
+
+      const text = await call(t.port, '/echo', {
+        method,
+        body: 'a=b',
+        headers: { 'content-type': 'text/plain', 'content-length': 3 },
+      });
+      assert.equal(text.status, 415, method);
+      const long = JSON.stringify(['x'.repeat(2_000)]);
+      const tooLong = await call(t.port, '/echo', {
+        method,
+        body: long,
+        headers: { 'content-type': 'application/json', 'content-length': long.length },
+      });
+      assert.equal(tooLong.status, 413, method);
+    }
+  });
+
+  it('runs the guards before a PUT, PATCH or DELETE reaches Go', async () => {
+    for (const method of ['PUT', 'PATCH', 'DELETE']) {
+      const res = await call(t.port, '/echo', { method, headers: { 'x-reject': 'global' } });
+      assert.equal(res.status, 403, method);
+    }
   });
 
   it('can forward the exact bytes of a body', async () => {
@@ -427,12 +480,15 @@ describe('routes', () => {
     assert.equal(untyped.status, 415);
   });
 
-  it('answers 400 to a GET with a body', async () => {
-    const res = await call(t.port, '/echo', {
-      body: '{}',
-      headers: { 'content-type': 'application/json', 'content-length': 2 },
-    });
-    assert.equal(res.status, 400);
+  it('answers 400 to a GET or HEAD with a body', async () => {
+    for (const method of ['GET', 'HEAD']) {
+      const res = await call(t.port, '/echo', {
+        method,
+        body: '{}',
+        headers: { 'content-type': 'application/json', 'content-length': 2 },
+      });
+      assert.equal(res.status, 400, method);
+    }
   });
 
   it('does not let a client choose the handler, the identity or a hidden header', async () => {

@@ -123,8 +123,9 @@ The source is in [`examples/basic`](examples/basic).
    that running requests can finish.
 
 The handler ID is the folder of `route.go` below `go/routes`. Folder names may have lowercase
-letters, digits, `-` and `_`. A file can export `GET`, `POST` or both. A handler has no URL of its
-own: only a Nest route can expose it.
+letters, digits, `-` and `_`. A file can export `GET`, `POST`, `PUT`, `PATCH` and `DELETE`. `GET`
+also answers `HEAD`, and is the only one that refuses a request body. A handler has no URL of its own:
+only a Nest route can expose it.
 
 ## Validate with DTOs, then call Go
 
@@ -318,8 +319,7 @@ Postgres setting. Remove it from the URL before you give it to a Go driver.
 
 ## Not there yet
 
-Streaming, multipart and raw bodies, methods other than GET and POST, routes generated from folders,
-Fastify, and Swagger types.
+Streaming, multipart and raw bodies, routes generated from folders, Fastify, and Swagger types.
 
 ## More
 

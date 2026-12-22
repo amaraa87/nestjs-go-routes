@@ -32,7 +32,7 @@ describe('CLI', () => {
     const dir = project({ 'go/routes/b/route.go': GOOD, 'go/routes/a-x/y_z/route.go': GOOD });
     const first = cli(dir);
     assert.equal(first.status, 0, first.stderr);
-    assert.match(first.stdout, /GET {2}a-x\/y_z\nGET {2}b\n/);
+    assert.match(first.stdout, /GET {4}a-x\/y_z\nGET {4}b\n/);
     const main = join(dir, 'go/.nestjs-go-routes/main.go');
     const text = readFileSync(main, 'utf8');
     assert.equal(cli(dir).status, 0);

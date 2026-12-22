@@ -28,11 +28,16 @@ const OutputDir = ".nestjs-go-routes"
 // Keep in step with HANDLER_ID in src/handler-id.ts.
 var segment = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 
-var supported = map[string]bool{"GET": true, "POST": true}
+// Keep in step with GO_METHODS in src/handler-id.ts.
+var supported = map[string]bool{"GET": true, "POST": true, "PUT": true, "PATCH": true, "DELETE": true}
 
-var unsupported = map[string]bool{
-	"HEAD": true, "PUT": true, "PATCH": true, "DELETE": true,
-	"OPTIONS": true, "CONNECT": true, "TRACE": true,
+const useInstead = "not supported; use GET, POST, PUT, PATCH or DELETE"
+
+var unsupported = map[string]string{
+	"HEAD":    "not needed; a GET handler answers HEAD too",
+	"OPTIONS": useInstead,
+	"CONNECT": useInstead,
+	"TRACE":   useInstead,
 }
 
 // Route is one route.go package.
@@ -119,11 +124,14 @@ func inspect(path string) ([]string, []error) {
 		switch d := decl.(type) {
 		case *ast.FuncDecl:
 			name := d.Name.Name
-			if d.Recv != nil || !(supported[name] || unsupported[name]) {
+			if d.Recv != nil {
 				continue
 			}
-			if unsupported[name] {
-				report(d.Pos(), "%s handlers are not supported yet; only GET and POST are", name)
+			if why := unsupported[name]; why != "" {
+				report(d.Pos(), "%s handlers are %s", name, why)
+				continue
+			}
+			if !supported[name] {
 				continue
 			}
 			if first, dup := seen[name]; dup {
@@ -152,7 +160,7 @@ func inspect(path string) ([]string, []error) {
 		return nil, problems
 	}
 	if len(seen) == 0 {
-		return nil, []error{fmt.Errorf("%s: no handler found; export func GET or func POST", path)}
+		return nil, []error{fmt.Errorf("%s: no handler found; export func GET, POST, PUT, PATCH or DELETE", path)}
 	}
 	methods := make([]string, 0, len(seen))
 	for m := range seen {
