@@ -40,8 +40,7 @@ over a private socket. You deploy Node.js and that executable. Go itself is only
 to build.
 
 > **Status: young.** It has run in one production application since December 2026, for one report.
-> Before 1.0, a minor version may change the API: see the [changelog](CHANGELOG.md). It is not on npm
-> yet.
+> Before 1.0, a minor version may change the API: see the [changelog](CHANGELOG.md).
 
 ## Is it worth it?
 
@@ -85,17 +84,11 @@ The source is in [`examples/basic`](examples/basic).
 
 ## Add it to your application
 
-1. Install it. Until it is on npm, build a tarball and install that:
+1. Install it:
 
    ```sh
-   # in a clone of this repository
-   npm ci && npm pack
-   # in your application
-   npm install ../nestjs-go-routes/nestjs-go-routes-0.4.0.tgz
+   npm install nestjs-go-routes
    ```
-
-   If you commit that file, check its version number when you replace it: pnpm keeps the installed
-   package if the file name is the same.
 
 2. Create a Go module next to `src`, and a handler in it:
 
