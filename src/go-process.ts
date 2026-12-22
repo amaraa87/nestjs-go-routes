@@ -409,7 +409,8 @@ export class GoProcess {
    * handlers ignore their cancellation.
    */
   private startWatch(): void {
-    if (this.watchTimer || this.stopping) return;
+    // A call can be given up between the exit of the process and the end of its calls.
+    if (this.watchTimer || this.stopping || this.socket.destroyed) return;
     const timer = setInterval(() => {
       // After the replies that have arrived.
       setImmediate(() => {

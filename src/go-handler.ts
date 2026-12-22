@@ -14,8 +14,9 @@ import {
 } from '@nestjs/common';
 import { HttpAdapterHost, Reflector } from '@nestjs/core';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { ServerHttp2Stream } from 'node:http2';
 import { of, type Observable } from 'rxjs';
-import { GoCallAbortedException, GoTimeoutException } from './errors.js';
+import { GoBadResponseException, GoCallAbortedException, GoTimeoutException } from './errors.js';
 import { GoClient } from './go-client.js';
 import { assertHandlerId, type GoMethod } from './handler-id.js';
 import { GO_ROUTES_OPTIONS, type ResolvedOptions } from './options.js';
@@ -27,7 +28,7 @@ export const GO_HANDLER_METADATA = 'nestjs-go-routes:handler';
  * extends the objects of Node.js, and Fastify wraps them and has them as `raw`.
  */
 interface HttpRequest extends IncomingMessage {
-  raw?: IncomingMessage;
+  raw?: IncomingMessage & { stream?: ServerHttp2Stream };
   originalUrl?: string;
   params?: Record<string, string | string[]>;
   body?: unknown;
@@ -60,7 +61,8 @@ export class GoHandlerInterceptor implements NestInterceptor {
 
     const disconnected = new AbortController();
     const onClose = () => {
-      if (!rawResponse.writableFinished) disconnected.abort();
+      // Not `writableFinished`, which HTTP/2 also sets when the client cancels.
+      if (!rawResponse.writableEnded) disconnected.abort();
     };
     rawResponse.once('close', onClose);
     // The client may have left while the guards ran.
@@ -84,6 +86,13 @@ export class GoHandlerInterceptor implements NestInterceptor {
         timeoutMs,
       });
       const adapter = this.adapterHost.httpAdapter;
+      // Before the headers, which the answer to a failure would keep.
+      if (result.status > 599 && adapter.getType() === 'fastify') {
+        this.logger.error(
+          `Go handler "${handler}" set status ${result.status}, over Fastify's 599`,
+        );
+        throw new GoBadResponseException();
+      }
       for (const [name, values] of Object.entries(result.headers)) {
         let value: string | string[] = values;
         if (name === 'set-cookie' || name === 'vary') {
@@ -183,9 +192,8 @@ function readBody(req: HttpRequest, raw: boolean): { body?: unknown; rawBody?: B
   const length = req.headers['content-length'];
   const hasBody =
     req.headers['transfer-encoding'] !== undefined ||
-    Number(length ?? 0) > 0 ||
-    // A body needs neither header there.
-    ((req.raw ?? req).httpVersionMajor >= 2 && req.body !== undefined);
+    // HTTP/2 needs neither header. Fastify does not read every body, so ask the stream.
+    (length === undefined ? req.raw?.stream?.endAfterHeaders === false : Number(length) > 0);
   if (!hasBody) return {};
   if (req.method === 'GET' || req.method === 'HEAD') {
     throw new BadRequestException('This route does not accept a request body');

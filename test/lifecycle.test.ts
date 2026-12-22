@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { copyFileSync, mkdtempSync, renameSync, rmSync, writeFileSync, chmodSync } from 'node:fs';
 import { get } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -34,6 +34,13 @@ const pidOf = async (port: number): Promise<number> => (await call(port, '/count
 
 /** Keeps Node.js busy, so that it reads no replies and runs no timers. */
 const block = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+/** Resolves once it is paused, because it can still answer just after the signal was sent. */
+const pause = async (pid: number) => {
+  process.kill(pid, 'SIGSTOP');
+  const state = () => execFileSync('ps', ['-o', 'stat=', '-p', String(pid)]).toString();
+  await until(() => state().trim().startsWith('T'), 'it is paused');
+};
 
 const script = (text: string): string => {
   const file = join(mkdtempSync(join(tmpdir(), 'go-routes-')), 'fake');
@@ -237,7 +244,7 @@ describe('lifecycle', () => {
     const go = t.app.get(GoClient, { strict: false });
     const { pid, socket } = (go as any).supervisor.current;
     try {
-      process.kill(pid, 'SIGSTOP');
+      await pause(pid);
       const body = 'x'.repeat(1_000_000);
       const stop = new AbortController();
       const calls = Array.from({ length: 8 }, () =>
@@ -287,7 +294,7 @@ describe('lifecycle', () => {
     // Too large for the buffer of the socket.
     const url = `/busy?ms=2000&x=${'x'.repeat(1_000_000)}`;
     try {
-      process.kill(pid, 'SIGSTOP');
+      await pause(pid);
       logs.length = 0;
       await assert.rejects(go.invoke({ handler: 'busy', method: 'GET', url, timeoutMs: 50 }), {
         status: 504,
@@ -587,7 +594,7 @@ describe('lifecycle', () => {
     const pid = await pidOf(t.port);
     try {
       logs.length = 0;
-      process.kill(pid, 'SIGSTOP');
+      await pause(pid);
       await assert.rejects(go.invoke({ handler: 'count', method: 'GET', timeoutMs: 100 }), {
         status: 504,
       });
@@ -626,7 +633,7 @@ describe('lifecycle', () => {
       await assert.rejects(go.invoke(busy as Parameters<typeof go.invoke>[0]), { status: 504 });
       // It has answered a probe by now, and no call can reach it any more.
       await new Promise((r) => setTimeout(r, 1_200));
-      process.kill(pid, 'SIGSTOP');
+      await pause(pid);
       await until(() => !isAlive(pid), 'the hanging process is gone', 8_000);
       await until(() => go.isReady(), 'a new process is ready');
     } finally {
@@ -642,11 +649,33 @@ describe('lifecycle', () => {
       const busy = { handler: 'busy', method: 'GET', url: '/busy?ms=300', timeoutMs: 50 };
       await assert.rejects(go.invoke(busy as Parameters<typeof go.invoke>[0]), { status: 504 });
       await new Promise((r) => setTimeout(r, 1_200));
-      process.kill(pid, 'SIGSTOP');
+      await pause(pid);
       await new Promise((r) => setTimeout(r, 2_500));
       assert.equal(go.isReady(), true);
     } finally {
       process.kill(pid, 'SIGCONT');
+      await t.close();
+    }
+  });
+
+  it('stops watching a process that dies while a call is given up', async () => {
+    // The first sleep holds the socket open, so that Node.js sees the exit before its end.
+    const binary = script(
+      `echo '{"protocol":${PROTOCOL_VERSION},"handlers":["GET count"]}' >&3; sleep 3 & sleep 0.3`,
+    );
+    const t = await startApp({}, { binary, restart: false });
+    const go = t.app.get(GoClient, { strict: false });
+    const { current } = (go as any).supervisor;
+    try {
+      const leaves = new AbortController();
+      void current.exited.then(() => leaves.abort());
+      await assert.rejects(go.invoke({ handler: 'count', method: 'GET', signal: leaves.signal }), {
+        status: 499,
+      });
+      // A timer that is left keeps Node.js from exiting.
+      assert.ok(!current.watchTimer);
+    } finally {
+      clearInterval(current.watchTimer);
       await t.close();
     }
   });
@@ -661,7 +690,7 @@ describe('lifecycle', () => {
     const pid = await pidOf(t.port);
     try {
       logs.length = 0;
-      process.kill(pid, 'SIGSTOP');
+      await pause(pid);
       await assert.rejects(go.invoke({ handler: 'count', method: 'GET', timeoutMs: 50 }), {
         status: 504,
       });
@@ -673,7 +702,7 @@ describe('lifecycle', () => {
       await until(() => go.isReady(), 'it answers again');
       assert.equal(await pidOf(t.port), pid);
 
-      process.kill(pid, 'SIGSTOP');
+      await pause(pid);
       await assert.rejects(go.invoke({ handler: 'count', method: 'GET', timeoutMs: 50 }), {
         status: 504,
       });
@@ -692,7 +721,7 @@ describe('lifecycle', () => {
     const go = t.app.get(GoClient, { strict: false });
     const pid = await pidOf(t.port);
     try {
-      process.kill(pid, 'SIGSTOP');
+      await pause(pid);
       await assert.rejects(go.invoke({ handler: 'count', method: 'GET', timeoutMs: 50 }), {
         status: 504,
       });

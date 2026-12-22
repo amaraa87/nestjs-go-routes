@@ -1,0 +1,31 @@
+name: Soak
+
+# By hand, before a release: gh workflow run soak.yml
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  soak:
+    name: ${{ matrix.platform }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [express, fastify]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache: false
+      - run: npm ci
+      # The stack of every panic goes to standard error.
+      - run: npm run test:soak -- --seconds 600 --platform ${{ matrix.platform }} 2> soak.log || (tail -n 200 soak.log; exit 1)
