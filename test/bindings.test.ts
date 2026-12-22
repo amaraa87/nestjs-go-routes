@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  All,
   Controller,
+  Delete,
   Get,
+  Head,
   Module,
+  Options,
   Param,
-  Put,
   Redirect,
   UseInterceptors,
   type Type,
@@ -42,12 +45,27 @@ describe('route validation at startup', () => {
     return rejects(C, /C\.b: the Go handler "GET echo" is already bound by C\.a/);
   });
 
-  it('rejects methods other than GET and POST', () => {
+  it('rejects methods that a Go handler cannot have', async () => {
     @Controller()
     class C {
-      @Put() @GoHandler('echo') a() {}
+      @Options() @GoHandler('echo') a() {}
+      @All() @GoHandler('echo') b() {}
+      @Head() @GoHandler('echo') c() {}
     }
-    return rejects(C, /needs @Get\(\) or @Post\(\), found PUT/);
+    for (const found of ['OPTIONS', 'ALL', 'HEAD']) {
+      await rejects(
+        C,
+        new RegExp(`needs @Get\\(\\), @Post.*, @Put.*, @Patch.* or @Delete.*, found ${found}`),
+      );
+    }
+  });
+
+  it('rejects a method that the handler does not export', () => {
+    @Controller()
+    class C {
+      @Delete() @GoHandler('count') a() {}
+    }
+    return rejects(C, /lacks handler.*DELETE count/);
   });
 
   it('rejects parameters, whose pipes would be skipped', () => {

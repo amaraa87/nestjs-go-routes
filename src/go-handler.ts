@@ -174,7 +174,7 @@ function readBody(req: HttpRequest, raw: boolean): { body?: unknown; rawBody?: B
   const length = req.headers['content-length'];
   const hasBody = req.headers['transfer-encoding'] !== undefined || Number(length ?? 0) > 0;
   if (!hasBody) return {};
-  if (req.method !== 'POST') {
+  if (req.method === 'GET' || req.method === 'HEAD') {
     throw new BadRequestException('This route does not accept a request body');
   }
   const contentType = (req.headers['content-type'] ?? '').toLowerCase();

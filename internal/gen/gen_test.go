@@ -28,6 +28,7 @@ func write(t *testing.T, files map[string]string) string {
 func TestDiscoverSortsAndIgnoresHelpers(t *testing.T) {
 	dir := write(t, map[string]string{
 		"b/route.go":        "package b\nfunc POST" + sig + "func GET" + sig + "func Helper() {}\ntype T struct{}\nfunc (T) PUT" + sig,
+		"c/route.go":        "package c\nfunc PUT" + sig + "func PATCH" + sig + "func DELETE" + sig,
 		"a/nested/route.go": "package a\nfunc GET" + sig,
 		"a/helper.go":       "package a\nfunc GET" + sig,
 	})
@@ -35,7 +36,7 @@ func TestDiscoverSortsAndIgnoresHelpers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []Route{{"a/nested", []string{"GET"}}, {"b", []string{"GET", "POST"}}}
+	want := []Route{{"a/nested", []string{"GET"}}, {"b", []string{"GET", "POST"}}, {"c", []string{"DELETE", "PATCH", "PUT"}}}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
@@ -48,7 +49,8 @@ func TestDiscoverRejects(t *testing.T) {
 		"result":             {"a/route.go", "package a\nfunc GET(w http.ResponseWriter, r *http.Request) error { return nil }", "must have the signature"},
 		"generic":            {"a/route.go", "package a\nfunc GET[T any]" + sig, "must have the signature"},
 		"duplicate":          {"a/route.go", "package a\nfunc GET" + sig + "func GET" + sig, "duplicate GET handler"},
-		"unsupported method": {"a/route.go", "package a\nfunc DELETE" + sig, "only GET and POST"},
+		"unsupported method": {"a/route.go", "package a\nfunc OPTIONS" + sig, "OPTIONS handlers are not supported; use GET, POST, PUT, PATCH or DELETE"},
+		"head":               {"a/route.go", "package a\nfunc GET" + sig + "func HEAD" + sig, "a GET handler answers HEAD too"},
 		"variable":           {"a/route.go", "package a\nvar GET = x", "must be declared as a function"},
 		"syntax":             {"a/route.go", "package a\nfunc GET(", "expected"},
 		"package main":       {"a/route.go", "package main\nfunc GET" + sig, "package main cannot be imported"},

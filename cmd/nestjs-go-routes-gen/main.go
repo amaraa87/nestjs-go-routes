@@ -51,7 +51,7 @@ func run(moduleDir, routesDir string) error {
 	}
 	for _, r := range found {
 		for _, m := range r.Methods {
-			fmt.Printf("%-4s %s\n", m, r.ID)
+			fmt.Printf("%-6s %s\n", m, r.ID)
 		}
 	}
 	return nil
