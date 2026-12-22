@@ -309,8 +309,8 @@ Tested in CI on Linux (x64) and macOS (arm64), with Node.js 22, 24 and 26, NestJ
 and Fastify, and Go 1.24 and the latest stable release. Windows is not supported.
 
 On Fastify, a wildcard has no name: read it with `r.PathValue("*")`. Fastify itself answers 400 to an
-empty body that is announced as JSON, and cannot send a status above 599: the client gets 502. HTTP/2
-works.
+empty body that is announced as JSON. It cannot send a status above 599: a `@GoHandler()` route
+answers 502 then, and after `invoke()` you have to check for it. HTTP/2 works.
 
 ## Troubleshooting
 

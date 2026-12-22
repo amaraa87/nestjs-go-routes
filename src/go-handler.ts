@@ -69,11 +69,16 @@ export class GoHandlerInterceptor implements NestInterceptor {
     if (rawResponse.destroyed || req.socket.destroyed) disconnected.abort();
 
     try {
+      const { signal } = disconnected;
+      if (signal.aborted) throw new GoCallAbortedException();
       const deadline = performance.now() + this.options.timeoutMs;
-      const body = readBody(req, this.options.forwardRawBody);
-      const identity = await this.identify(context, handler, disconnected.signal);
+      const wait = <T>(work: T | PromiseLike<T>, what: string) =>
+        this.inTime(work, `The ${what} for Go handler "${handler}"`, deadline, signal);
+      const hasBody = await wait(bodyFollows(req), 'body');
+      const body = hasBody ? readBody(req, this.options.forwardRawBody) : {};
+      const identity = await wait(this.options.identity?.(context), 'identity');
       const timeoutMs = Math.ceil(deadline - performance.now());
-      if (timeoutMs <= 0) throw this.identityTooLate(handler);
+      if (timeoutMs <= 0) throw this.tooLate(`The identity for Go handler "${handler}"`);
       const result = await this.client.invoke({
         handler,
         method: req.method as GoMethod | 'HEAD',
@@ -82,7 +87,7 @@ export class GoHandlerInterceptor implements NestInterceptor {
         headers: this.pickHeaders(req),
         ...body,
         identity,
-        signal: disconnected.signal,
+        signal,
         timeoutMs,
       });
       const adapter = this.adapterHost.httpAdapter;
@@ -116,24 +121,23 @@ export class GoHandlerInterceptor implements NestInterceptor {
   }
 
   /**
-   * Waits for the `identity` option no longer than for the whole call. What it
-   * returns after that is ignored.
+   * Waits no longer than for the whole call, and only while the client is there.
+   * What comes after that is ignored.
    */
-  private async identify(
-    context: ExecutionContext,
-    handler: string,
+  private async inTime<T>(
+    work: T | PromiseLike<T>,
+    what: string,
+    deadline: number,
     disconnected: AbortSignal,
-  ): Promise<unknown> {
-    if (disconnected.aborted) throw new GoCallAbortedException();
-    const identity = this.options.identity?.(context);
-    if (typeof (identity as PromiseLike<unknown> | undefined)?.then !== 'function') return identity;
+  ): Promise<T> {
+    if (typeof (work as PromiseLike<T> | undefined)?.then !== 'function') return work;
     let timer: NodeJS.Timeout | undefined;
     let onAbort = () => {};
     try {
       return await Promise.race([
-        identity,
-        new Promise((_, reject) => {
-          timer = setTimeout(() => reject(this.identityTooLate(handler)), this.options.timeoutMs);
+        work,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(this.tooLate(what)), deadline - performance.now());
           onAbort = () => reject(new GoCallAbortedException());
           disconnected.addEventListener('abort', onAbort, { once: true });
         }),
@@ -144,8 +148,8 @@ export class GoHandlerInterceptor implements NestInterceptor {
     }
   }
 
-  private identityTooLate(handler: string): Error {
-    this.logger.error(`The identity for Go handler "${handler}" took too long`);
+  private tooLate(what: string): Error {
+    this.logger.error(`${what} took too long`);
     return new GoTimeoutException();
   }
 
@@ -184,17 +188,27 @@ function flattenParams(params: HttpRequest['params']): Record<string, string> {
   );
 }
 
-/**
- * Takes the JSON body that Nest has parsed. The request stream itself is
- * already consumed at this point.
- */
-function readBody(req: HttpRequest, raw: boolean): { body?: unknown; rawBody?: Buffer } {
+/** Whether the request has a body, or a promise of it if no header tells. */
+function bodyFollows(req: HttpRequest): boolean | Promise<boolean> {
+  if (req.headers['transfer-encoding'] !== undefined) return true;
   const length = req.headers['content-length'];
-  const hasBody =
-    req.headers['transfer-encoding'] !== undefined ||
-    // HTTP/2 needs neither header. Fastify does not read every body, so ask the stream.
-    (length === undefined ? req.raw?.stream?.endAfterHeaders === false : Number(length) > 0);
-  if (!hasBody) return {};
+  if (length !== undefined) return Number(length) > 0;
+  // HTTP/2 needs neither header.
+  const { raw } = req;
+  if (!raw?.stream || raw.stream.endAfterHeaders) return false;
+  if (req.body !== undefined) return true;
+  // A middleware has read it.
+  if (raw.readableEnded) return false;
+  // Fastify does not read a body without a type, or that of a GET. It can still turn
+  // out to be empty.
+  return new Promise((resolve) => {
+    raw.once('data', () => resolve(true));
+    raw.once('end', () => resolve(false));
+  });
+}
+
+/** Takes the JSON body that Nest has parsed. */
+function readBody(req: HttpRequest, raw: boolean): { body?: unknown; rawBody?: Buffer } {
   if (req.method === 'GET' || req.method === 'HEAD') {
     throw new BadRequestException('This route does not accept a request body');
   }

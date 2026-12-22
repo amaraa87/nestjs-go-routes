@@ -66,6 +66,7 @@ function send(port: number, method: string, path: string, body?: string, leaveAf
       },
     );
     req.on('error', (err) => (left ? resolve(undefined) : reject(err)));
+    req.setTimeout(10_000, () => req.destroy(new Error(`no answer to ${method} ${path}`)));
     if (leaveAfterMs !== undefined) {
       setTimeout(() => {
         left = true;
@@ -135,6 +136,7 @@ async function main() {
   );
   const go = t.app.get(GoClient, { strict: false }) as any;
   const pids: number[] = [go.supervisor.current.pid];
+  const files = openFiles();
   const end = Date.now() + seconds * 1_000;
   let id = 0;
   const load = Promise.all(
@@ -148,7 +150,7 @@ async function main() {
   );
 
   await sleep(WARM_UP_MS);
-  const before = { heapMb: memory(), files: openFiles(), goMb: goMb(pids[0] as number) };
+  const before = { heapMb: memory(), files, goMb: goMb(pids[0] as number) };
   while (!(await Promise.race([finished, sleep(KILL_EVERY_MS, false, { ref: false })]))) {
     if (args['no-kill'] || end - Date.now() < 10_000) continue;
     const outage = { from: Date.now(), to: Infinity };
@@ -172,6 +174,7 @@ async function main() {
   await until(() => pids.every((pid) => !isAlive(pid)), 'no Go process is left');
   console.log(JSON.stringify({ platform, seconds, requests: id, counts, before, after, processes: pids.length })); // prettier-ignore
   assert.ok(after.heapMb - before.heapMb < 5, 'the heap grew');
+  assert.ok(after.goMb - before.goMb < 20, 'the memory of Go grew');
   assert.ok(after.files <= before.files, 'files or sockets were left open');
   // One that is left keeps Node.js from exiting.
   assert.ok(!process.getActiveResourcesInfo().includes('Timeout'), 'a timer is left');
