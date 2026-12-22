@@ -22,12 +22,19 @@ import { GO_ROUTES_OPTIONS, type ResolvedOptions } from './options.js';
 
 export const GO_HANDLER_METADATA = 'nestjs-go-routes:handler';
 
-/** What the interceptor reads from a request, on top of Node's own type. */
+/**
+ * What the interceptor reads from a request, on top of Node's own type. Express
+ * extends the objects of Node.js, and Fastify wraps them and has them as `raw`.
+ */
 interface HttpRequest extends IncomingMessage {
+  raw?: IncomingMessage;
   originalUrl?: string;
   params?: Record<string, string | string[]>;
   body?: unknown;
   rawBody?: Buffer;
+}
+interface HttpResponse extends ServerResponse {
+  raw?: ServerResponse;
 }
 
 /** Answers a route from Go instead of from its controller method. */
@@ -48,15 +55,16 @@ export class GoHandlerInterceptor implements NestInterceptor {
     }
     const handler = this.reflector.get<string>(GO_HANDLER_METADATA, context.getHandler());
     const req = context.switchToHttp().getRequest<HttpRequest>();
-    const res = context.switchToHttp().getResponse<ServerResponse>();
+    const res = context.switchToHttp().getResponse<HttpResponse>();
+    const rawResponse = res.raw ?? res;
 
     const disconnected = new AbortController();
     const onClose = () => {
-      if (!res.writableFinished) disconnected.abort();
+      if (!rawResponse.writableFinished) disconnected.abort();
     };
-    res.once('close', onClose);
+    rawResponse.once('close', onClose);
     // The client may have left while the guards ran.
-    if (res.destroyed || req.socket.destroyed) disconnected.abort();
+    if (rawResponse.destroyed || req.socket.destroyed) disconnected.abort();
 
     try {
       const deadline = performance.now() + this.options.timeoutMs;
@@ -77,23 +85,24 @@ export class GoHandlerInterceptor implements NestInterceptor {
       });
       const adapter = this.adapterHost.httpAdapter;
       for (const [name, values] of Object.entries(result.headers)) {
-        if (name === 'set-cookie') {
-          // Keep the cookies of guards and middleware.
-          values.forEach((value) => adapter.appendHeader?.(res, name, value));
-        } else if (name === 'vary') {
-          // CORS depends on "Vary: Origin", so add to it instead of replacing it.
-          const all = [res.getHeader(name) ?? [], values].flat().map(String);
-          adapter.setHeader(res, name, all.join(', '));
-        } else {
-          adapter.setHeader(res, name, (values.length === 1 ? values[0] : values) as string);
+        let value: string | string[] = values;
+        if (name === 'set-cookie' || name === 'vary') {
+          // Keep the cookies of guards and middleware, and "Vary: Origin" of CORS.
+          value = [res.getHeader(name) ?? [], values].flat().map(String);
+          if (name === 'vary') value = value.join(', ');
+          // Fastify adds to the cookies it has, which are in the value already.
+          res.removeHeader(name);
+        } else if (values.length === 1) {
+          value = values[0] as string;
         }
+        adapter.setHeader(res, name, value as string);
       }
       // Otherwise keep what Nest has set: @HttpCode(), or 201 for POST.
       if (result.hasExplicitStatus) adapter.status(res, result.status);
       // Nest sends a string as it is, so the bytes from Go are not re-encoded.
       return of(result.text === '' ? undefined : result.text);
     } finally {
-      res.off('close', onClose);
+      rawResponse.off('close', onClose);
     }
   }
 
@@ -172,7 +181,11 @@ function flattenParams(params: HttpRequest['params']): Record<string, string> {
  */
 function readBody(req: HttpRequest, raw: boolean): { body?: unknown; rawBody?: Buffer } {
   const length = req.headers['content-length'];
-  const hasBody = req.headers['transfer-encoding'] !== undefined || Number(length ?? 0) > 0;
+  const hasBody =
+    req.headers['transfer-encoding'] !== undefined ||
+    Number(length ?? 0) > 0 ||
+    // A body needs neither header there.
+    ((req.raw ?? req).httpVersionMajor >= 2 && req.body !== undefined);
   if (!hasBody) return {};
   if (req.method === 'GET' || req.method === 'HEAD') {
     throw new BadRequestException('This route does not accept a request body');
@@ -182,7 +195,7 @@ function readBody(req: HttpRequest, raw: boolean): { body?: unknown; rawBody?: B
   if (mediaType !== 'application/json') {
     throw new UnsupportedMediaTypeException('This route only accepts application/json');
   }
-  // The parser of Express sets a body even if a chunked request turns out to be empty.
+  // The parser sets a body even if a chunked request turns out to be empty.
   if (req.body === undefined) {
     throw new InternalServerErrorException('The JSON body parser is disabled');
   }
@@ -198,7 +211,7 @@ function readBody(req: HttpRequest, raw: boolean): { body?: unknown; rawBody?: B
       'forwardRawBody needs NestFactory.create(AppModule, { rawBody: true })',
     );
   }
-  // Express skips a byte order mark, but encoding/json in Go rejects it.
+  // Nest's parsers skip a byte order mark, but encoding/json in Go rejects it.
   const hasMark = req.rawBody.subarray(0, 3).equals(BYTE_ORDER_MARK);
   return { rawBody: hasMark ? req.rawBody.subarray(3) : req.rawBody };
 }

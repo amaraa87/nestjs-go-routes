@@ -6,6 +6,8 @@ import {
   type ModuleMetadata,
 } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
+import { ExpressAdapter } from '@nestjs/platform-express';
+import { FastifyAdapter } from '@nestjs/platform-fastify';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync } from 'node:fs';
 import { request, type IncomingHttpHeaders, type RequestOptions } from 'node:http';
@@ -39,6 +41,9 @@ export const logs: string[] = [];
 const record = (...args: unknown[]) => void logs.push(args.map(String).join(' '));
 Logger.overrideLogger({ log: record, error: record, warn: record, fatal: record });
 
+export const PLATFORMS = ['express', 'fastify'] as const;
+export type Platform = (typeof PLATFORMS)[number];
+
 export interface TestApp {
   app: INestApplication;
   port: number;
@@ -50,6 +55,7 @@ export async function startApp(
   options: Partial<GoRoutesOptions> = {},
   configure: (app: INestApplication) => void = () => {},
   appOptions: NestApplicationOptions = {},
+  adapter: Platform | FastifyAdapter = 'express',
 ): Promise<TestApp> {
   class AppModule {}
   Reflect.defineMetadata('controllers', parts.controllers ?? [], AppModule);
@@ -59,7 +65,12 @@ export async function startApp(
     [GoRoutesModule.forRoot({ binary: fixtureBinary(), ...options }), ...(parts.imports ?? [])],
     AppModule,
   );
-  const app = await NestFactory.create(AppModule, { abortOnError: false, ...appOptions });
+  if (adapter === 'fastify') adapter = new FastifyAdapter();
+  const app = await NestFactory.create(
+    AppModule,
+    adapter === 'express' ? new ExpressAdapter() : adapter,
+    { abortOnError: false, ...appOptions },
+  );
   configure(app);
   await app.listen(0, '127.0.0.1');
   const { port } = app.getHttpServer().address() as AddressInfo;
