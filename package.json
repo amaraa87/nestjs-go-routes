@@ -1,6 +1,6 @@
 {
   "name": "nestjs-go-routes",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "description": "Write individual NestJS routes in Go. Keep your guards, routing and deployment.",
   "keywords": [
     "nestjs",
@@ -36,6 +36,7 @@
     "go.mod",
     "cmd",
     "internal",
+    "CHANGELOG.md",
     "!**/*_test.go"
   ],
   "engines": {
@@ -49,6 +50,7 @@
     "test:go": "go vet ./cmd/... ./internal/... && go test -race ./cmd/... ./internal/... && go -C bench/go test ./load",
     "test:node": "npm run build && node scripts/clean.mjs .test-dist && tsc -p tsconfig.test.json && node --test --test-reporter=spec --test-timeout=120000 --test-concurrency=1 \".test-dist/**/*.test.js\"",
     "test:example": "node scripts/example.mjs smoke",
+    "test:soak": "npm run build && node scripts/clean.mjs .test-dist && tsc -p tsconfig.test.json && node --expose-gc .test-dist/test/soak.js",
     "demo": "node scripts/example.mjs demo",
     "bench": "node bench/run.mjs",
     "format": "prettier --write . && gofmt -w cmd internal test/fixtures examples/basic/go bench",

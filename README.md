@@ -39,8 +39,9 @@ All handlers are compiled into one executable. Nest starts it once, keeps it run
 over a private socket. You deploy Node.js and that executable. Go itself is only needed
 to build.
 
-> **Status: early.** The bridge is tested end to end, but it has no production mileage, the API may
-> change, and it is not on npm yet.
+> **Status: young.** It has run in one production application since December 2026, for one report.
+> Before 1.0, a minor version may change the API: see the [changelog](CHANGELOG.md). It is not on npm
+> yet.
 
 ## Is it worth it?
 
@@ -90,7 +91,7 @@ The source is in [`examples/basic`](examples/basic).
    # in a clone of this repository
    npm ci && npm pack
    # in your application
-   npm install ../nestjs-go-routes/nestjs-go-routes-0.3.2.tgz
+   npm install ../nestjs-go-routes/nestjs-go-routes-0.4.0.tgz
    ```
 
    If you commit that file, check its version number when you replace it: pnpm keeps the installed
@@ -224,6 +225,10 @@ started again, five times with increasing delays and then once a minute. A proce
 answering is killed about five seconds after a call to it timed out, and replaced the same way. With
 restarts switched off it is not killed, because nothing would replace it.
 
+A panic in a handler fails that call alone. As in any Go server, a panic in a goroutine that the
+handler started ends the process instead, and every running call gets 503. Recover in those
+goroutines.
+
 By default the application does not start without a working Go process. With `required: false` it
 does: the Go routes answer 503 and the process is tried again as after a crash. That suits an
 application whose other routes matter more, or that can do the work without Go:
@@ -295,13 +300,17 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 npx nestjs-go-routes build
 [`examples/basic/Dockerfile`](examples/basic/Dockerfile) is a multi-stage build whose final image has
 no Go toolchain.
 
+Each Node.js process starts its own Go process. With the cluster module or PM2, count the memory and
+the database connections of the Go handlers once per worker.
+
 ## Supported versions
 
 Tested in CI on Linux (x64) and macOS (arm64), with Node.js 22, 24 and 26, NestJS 11 and 12 on Express
 and Fastify, and Go 1.24 and the latest stable release. Windows is not supported.
 
 On Fastify, a wildcard has no name: read it with `r.PathValue("*")`. Fastify itself answers 400 to an
-empty body that is announced as JSON. HTTP/2 works.
+empty body that is announced as JSON, and cannot send a status above 599: the client gets 502. HTTP/2
+works.
 
 ## Troubleshooting
 
@@ -329,7 +338,8 @@ Streaming, multipart and raw bodies, routes generated from folders, and Swagger 
 - [Architecture](docs/architecture.md): the protocol, the process life cycle, and why it is built
   this way
 - [Benchmarks](docs/benchmarks.md): method, all results, and how to run them
-- [Contributing](CONTRIBUTING.md)
+- [Changelog](CHANGELOG.md)
+- [Contributing](CONTRIBUTING.md), and how to [report a vulnerability](SECURITY.md)
 
 The idea of a `route.go` next to a JavaScript application comes from
 [Native Languages in Next.js](https://nextjs.org/blog/native-languages-in-nextjs).

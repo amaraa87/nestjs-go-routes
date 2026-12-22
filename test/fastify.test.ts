@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import type { ServerResponse } from 'node:http';
-import { connect } from 'node:http2';
+import { connect, constants } from 'node:http2';
 import { describe, it } from 'node:test';
 import {
   Controller,
@@ -13,7 +13,7 @@ import {
 } from '@nestjs/common';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { GoHandler } from '../src/index.js';
-import { call, startApp } from './support.js';
+import { call, logs, startApp, until } from './support.js';
 
 class CookieGuard implements CanActivate {
   canActivate(context: ExecutionContext): boolean {
@@ -22,11 +22,23 @@ class CookieGuard implements CanActivate {
   }
 }
 
+let letIn = () => {};
+class SlowGuard implements CanActivate {
+  canActivate(): Promise<boolean> {
+    return new Promise((resolve) => (letIn = () => resolve(true)));
+  }
+}
+
 @Controller()
 class C {
   @Get('echo') @GoHandler('echo') echo() {}
   @Put('echo') @GoHandler('echo') putEcho() {}
+  @Post('echo') @GoHandler('echo') postEcho() {}
   @Post('redirect') @UseGuards(CookieGuard) @GoHandler('redirect') cookies() {}
+  @Get('slow') @GoHandler('slow') slow() {}
+  @Post('slow') @GoHandler('slow') stats() {}
+  @Get('guarded') @UseGuards(SlowGuard) @GoHandler('count') guarded() {}
+  @Get('status') @GoHandler('status') status() {}
 }
 const controllers = [C];
 
@@ -94,8 +106,76 @@ describe('Fastify', () => {
       const headers = { ':method': 'PUT', ':path': '/echo', 'content-type': 'application/json' };
       const put = await http2Call(t.port, headers, '{"a":1}');
       assert.deepEqual([put.status, put.json.body], [200, '{"a":1}']);
-      const text = await http2Call(t.port, { ...headers, 'content-type': 'text/plain' }, 'a');
-      assert.equal(text.status, 415);
+    } finally {
+      await t.close();
+    }
+  });
+
+  it('refuses the same bodies over HTTP/2 as over HTTP/1', async () => {
+    const adapter = new FastifyAdapter({ http2: true } as object);
+    const t = await startApp({ controllers }, {}, undefined, {}, adapter);
+    const send = async (method: string, type?: string, body?: string) => {
+      const headers = {
+        ':method': method,
+        ':path': '/echo',
+        ...(type && { 'content-type': type }),
+      };
+      return (await http2Call(t.port, headers, body)).status;
+    };
+    try {
+      assert.equal(await send('POST', 'text/plain', 'a'), 415);
+      // Fastify does not read these two, so their body would be lost.
+      assert.equal(await send('POST', undefined, '{"a":1}'), 415);
+      assert.equal(await send('GET', undefined, '{"a":1}'), 400);
+      assert.equal(await send('POST'), 201);
+      assert.equal(await send('POST', 'text/plain'), 201);
+    } finally {
+      await t.close();
+    }
+  });
+
+  it('notices over HTTP/2 that a client has left', async () => {
+    const adapter = new FastifyAdapter({ http2: true } as object);
+    const t = await startApp({ controllers }, { timeoutMs: 60_000 }, undefined, {}, adapter);
+    const stats = async () =>
+      (await http2Call(t.port, { ':method': 'POST', ':path': '/slow' })).json;
+    const session = connect(`http://127.0.0.1:${t.port}`);
+    const leave = async (path: string, once: () => boolean | Promise<boolean>) => {
+      const stream = session.request({ ':path': path });
+      stream.on('error', () => {});
+      await until(once, `${path} runs`);
+      stream.close(constants.NGHTTP2_CANCEL);
+      await new Promise((resolve) => stream.once('close', resolve));
+    };
+    try {
+      const before = await stats();
+      await leave('/slow?ms=50000', async () => (await stats()).started === before.started + 1);
+      await until(
+        async () => (await stats()).cancelled === before.cancelled + 1,
+        'the handler is cancelled',
+      );
+      logs.length = 0;
+      letIn = () => {};
+      const none = letIn;
+      await leave('/guarded', () => letIn !== none);
+      await new Promise((r) => setTimeout(r, 50));
+      letIn();
+      await new Promise((r) => setTimeout(r, 50));
+      assert.deepEqual(logs, []);
+    } finally {
+      session.destroy();
+      await t.close();
+    }
+  });
+
+  it('answers 502 for a status that Fastify cannot send', async () => {
+    const t = await startApp({ controllers }, {}, undefined, {}, 'fastify');
+    try {
+      assert.equal((await call(t.port, '/status?code=599')).status, 599);
+      logs.length = 0;
+      const res = await call(t.port, '/status?code=600');
+      assert.equal(res.status, 502);
+      assert.match(logs.join('\n'), /status 600/);
     } finally {
       await t.close();
     }

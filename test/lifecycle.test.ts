@@ -651,6 +651,28 @@ describe('lifecycle', () => {
     }
   });
 
+  it('stops watching a process that dies while a call is given up', async () => {
+    // The first sleep holds the socket open, so that Node.js sees the exit before its end.
+    const binary = script(
+      `echo '{"protocol":${PROTOCOL_VERSION},"handlers":["GET count"]}' >&3; sleep 3 & sleep 0.3`,
+    );
+    const t = await startApp({}, { binary, restart: false });
+    const go = t.app.get(GoClient, { strict: false });
+    const { current } = (go as any).supervisor;
+    try {
+      const leaves = new AbortController();
+      void current.exited.then(() => leaves.abort());
+      await assert.rejects(go.invoke({ handler: 'count', method: 'GET', signal: leaves.signal }), {
+        status: 499,
+      });
+      // A timer that is left keeps Node.js from exiting.
+      assert.ok(!current.watchTimer);
+    } finally {
+      clearInterval(current.watchTimer);
+      await t.close();
+    }
+  });
+
   it('waits for a process that hangs if none would follow it', async () => {
     const restart = { maxAttempts: 1, initialDelayMs: 10, retryAfterMs: false } as const;
     const t = await startApp({ controllers }, { restart });

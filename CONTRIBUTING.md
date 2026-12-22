@@ -6,6 +6,7 @@ You need Node.js 22.12 or newer and Go 1.24 or newer. Run everything in the repo
 npm ci
 npm test               # Go tests with the race detector, then integration tests
 npm run test:example   # packs the library, installs it in examples/basic and checks it
+npm run test:soak      # three minutes of load, disconnects, panics and killed processes
 npm run format         # Prettier and gofmt
 ```
 
@@ -20,6 +21,9 @@ npm install --no-save @nestjs/{common,core,platform-express,platform-fastify,tes
 npm test
 npm ci   # back to the locked versions
 ```
+
+The soak test checks every answer, and that no memory, socket or process is left behind. Run it after
+a change to the bridge, and the "Soak" workflow, which runs it on Linux, before a release.
 
 `internal/bridge/server.go` is copied into every user's Go module, so it can only import the
 standard library. If you change what Node and Go send to each other, read
