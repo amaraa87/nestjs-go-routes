@@ -17,7 +17,6 @@
   },
   "license": "MIT",
   "author": "Amarsanaa Jargal",
-  "private": true,
   "type": "commonjs",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
