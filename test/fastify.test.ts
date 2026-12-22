@@ -42,8 +42,11 @@ class C {
 }
 const controllers = [C];
 
-/** Sends one request over HTTP/2, where a body needs no header that announces it. */
-async function http2Call(port: number, headers: Record<string, string>, body?: string) {
+/**
+ * Sends one request over HTTP/2, where a body needs no header that announces it.
+ * With '' as the body, only a second, empty frame tells that there is none.
+ */
+async function http2Call(port: number, headers: Record<string, string>, body?: string, waitMs = 0) {
   const session = connect(`http://127.0.0.1:${port}`);
   try {
     return await new Promise<{ status: number; json: any }>((resolve, reject) => {
@@ -55,7 +58,7 @@ async function http2Call(port: number, headers: Record<string, string>, body?: s
       stream.on('data', (chunk) => (text += chunk));
       stream.on('error', reject);
       stream.on('end', () => resolve({ status, json: text && JSON.parse(text) }));
-      if (body !== undefined) stream.end(body);
+      if (body !== undefined) setTimeout(() => stream.end(body), waitMs);
     });
   } finally {
     session.close();
@@ -114,13 +117,13 @@ describe('Fastify', () => {
   it('refuses the same bodies over HTTP/2 as over HTTP/1', async () => {
     const adapter = new FastifyAdapter({ http2: true } as object);
     const t = await startApp({ controllers }, {}, undefined, {}, adapter);
-    const send = async (method: string, type?: string, body?: string) => {
+    const send = async (method: string, type?: string, body?: string, waitMs?: number) => {
       const headers = {
         ':method': method,
         ':path': '/echo',
         ...(type && { 'content-type': type }),
       };
-      return (await http2Call(t.port, headers, body)).status;
+      return (await http2Call(t.port, headers, body, waitMs)).status;
     };
     try {
       assert.equal(await send('POST', 'text/plain', 'a'), 415);
@@ -129,6 +132,24 @@ describe('Fastify', () => {
       assert.equal(await send('GET', undefined, '{"a":1}'), 400);
       assert.equal(await send('POST'), 201);
       assert.equal(await send('POST', 'text/plain'), 201);
+      for (const waitMs of [0, 50]) {
+        assert.equal(await send('POST', undefined, '', waitMs), 201);
+        assert.equal(await send('GET', undefined, '', waitMs), 200);
+        assert.equal(await send('POST', undefined, '{"a":1}', waitMs), 415);
+      }
+    } finally {
+      await t.close();
+    }
+  });
+
+  it('does not wait for the end of an HTTP/2 request beyond the deadline', async () => {
+    const adapter = new FastifyAdapter({ http2: true } as object);
+    const t = await startApp({ controllers }, { timeoutMs: 100 }, undefined, {}, adapter);
+    try {
+      logs.length = 0;
+      const res = await http2Call(t.port, { ':method': 'POST', ':path': '/echo' }, '', 1_000);
+      assert.equal(res.status, 504);
+      assert.match(logs.join('\n'), /The body for Go handler "echo" took too long/);
     } finally {
       await t.close();
     }
@@ -140,8 +161,8 @@ describe('Fastify', () => {
     const stats = async () =>
       (await http2Call(t.port, { ':method': 'POST', ':path': '/slow' })).json;
     const session = connect(`http://127.0.0.1:${t.port}`);
-    const leave = async (path: string, once: () => boolean | Promise<boolean>) => {
-      const stream = session.request({ ':path': path });
+    const leave = async (path: string, once: () => boolean | Promise<boolean>, method = 'GET') => {
+      const stream = session.request({ ':method': method, ':path': path });
       stream.on('error', () => {});
       await until(once, `${path} runs`);
       stream.close(constants.NGHTTP2_CANCEL);
@@ -160,6 +181,9 @@ describe('Fastify', () => {
       await leave('/guarded', () => letIn !== none);
       await new Promise((r) => setTimeout(r, 50));
       letIn();
+      // This one leaves before it has told whether a body follows.
+      const sent = Date.now();
+      await leave('/echo', () => Date.now() - sent > 50, 'POST');
       await new Promise((r) => setTimeout(r, 50));
       assert.deepEqual(logs, []);
     } finally {
