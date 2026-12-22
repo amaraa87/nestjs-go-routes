@@ -22,7 +22,7 @@ import {
 import { APP_GUARD } from '@nestjs/core';
 import { tap } from 'rxjs';
 import { GoHandler } from '../src/index.js';
-import { call, postJson, startApp, type TestApp } from './support.js';
+import { call, PLATFORMS, postJson, startApp, type Platform, type TestApp } from './support.js';
 
 const trace: string[] = [];
 const unbound = (): never => {
@@ -90,9 +90,6 @@ class PlainController {
   @Delete('echo') @GoHandler('echo') deleteEcho() {
     return unbound();
   }
-  @Get('items/:id/files/*rest') @GoHandler('items') items() {
-    return unbound();
-  }
   @Get('status') @GoHandler('status') status() {
     return unbound();
   }
@@ -143,12 +140,36 @@ class PlainController {
 @Module({ controllers: [PlainController] })
 class PlainModule {}
 
-describe('routes', () => {
+// Fastify knows only wildcards without a name.
+@Controller()
+class ExpressWildcard {
+  @Get('items/:id/files/*rest') @GoHandler('items') items() {
+    return unbound();
+  }
+}
+@Controller()
+class FastifyWildcard {
+  @Get('items/:id/files/*') @GoHandler('items') items() {
+    return unbound();
+  }
+}
+
+const routes = (platform: Platform) => () => {
+  const start = (
+    parts: Parameters<typeof startApp>[0],
+    options: Parameters<typeof startApp>[1],
+    configure?: Parameters<typeof startApp>[2],
+    appOptions?: Parameters<typeof startApp>[3],
+  ) => startApp(parts, options, configure, appOptions, platform);
+
   let t: TestApp;
   before(async () => {
-    t = await startApp(
+    t = await start(
       {
-        controllers: [GuardedController],
+        controllers: [
+          GuardedController,
+          platform === 'fastify' ? FastifyWildcard : ExpressWildcard,
+        ],
         imports: [PlainModule],
         providers: [{ provide: APP_GUARD, useClass: guard('global') }],
       },
@@ -213,7 +234,9 @@ describe('routes', () => {
 
   it('passes named and wildcard parameters, decoded', async () => {
     const res = await call(t.port, `/items/${encodeURIComponent('а/б')}/files/x/y`);
-    assert.deepEqual(res.json, { id: 'а/б', rest: 'x/y' });
+    // Its name is "*" on Fastify, for @Param() too.
+    const wildcard = platform === 'fastify' ? { rest: '', star: 'x/y' } : { rest: 'x/y', star: '' };
+    assert.deepEqual(res.json, { id: 'а/б', ...wildcard });
   });
 
   it('passes a JSON body, with 201 as the default status of POST', async () => {
@@ -276,7 +299,7 @@ describe('routes', () => {
     assert.equal((await send(t.port)).json.body, '{"id":9007199254740992}');
 
     const controllers = [PlainController];
-    const s = await startApp({ controllers }, { forwardRawBody: true }, undefined, {
+    const s = await start({ controllers }, { forwardRawBody: true }, undefined, {
       rawBody: true,
     });
     try {
@@ -308,12 +331,13 @@ describe('routes', () => {
         body: Buffer.from(exact, 'utf16le'),
         headers: { 'content-type': 'application/json; charset=utf-16le' },
       });
-      assert.equal(utf16.status, 415);
+      // Fastify reads every body as UTF-8, so this is no JSON to it.
+      assert.equal(utf16.status, platform === 'fastify' ? 400 : 415);
       assert.equal((await call(s.port, '/echo', { method: 'POST' })).json.body, '');
     } finally {
       await s.close();
     }
-    const misconfigured = await startApp({ controllers }, { forwardRawBody: true });
+    const misconfigured = await start({ controllers }, { forwardRawBody: true });
     try {
       assert.equal((await send(misconfigured.port)).status, 500);
     } finally {
@@ -326,7 +350,9 @@ describe('routes', () => {
     assert.deepEqual([res.status, res.json.body], [201, '']);
   });
 
-  it('accepts an empty chunked POST, and refuses a body that nothing has parsed', async () => {
+  it('refuses a body that nothing has parsed, and leaves an empty one to Nest', async () => {
+    // Fastify answers an empty body of type JSON itself. Express takes it for none.
+    const emptyStatus = platform === 'fastify' ? 400 : 201;
     const send = (port: number, body: string, framing: object) =>
       call(port, '/echo', {
         method: 'POST',
@@ -336,22 +362,24 @@ describe('routes', () => {
     const chunked = { 'transfer-encoding': 'chunked' };
     const full = await send(t.port, '{"a":1}', chunked);
     assert.deepEqual([full.status, full.json.body], [201, '{"a":1}']);
-    assert.equal((await send(t.port, '', chunked)).status, 201);
+    assert.equal((await send(t.port, '', chunked)).status, emptyStatus);
 
     const controllers = [PlainController];
     for (const forwardRawBody of [false, true]) {
-      const raw = await startApp({ controllers }, { forwardRawBody }, undefined, {
+      const raw = await start({ controllers }, { forwardRawBody }, undefined, {
         rawBody: forwardRawBody,
       });
-      const unparsed = await startApp({ controllers }, { forwardRawBody }, undefined, {
+      const unparsed = await start({ controllers }, { forwardRawBody }, undefined, {
         bodyParser: false,
       });
       try {
-        assert.equal((await send(raw.port, '', chunked)).status, 201);
+        assert.equal((await send(raw.port, '', chunked)).status, emptyStatus);
         assert.equal((await send(raw.port, '{"a":1}', chunked)).json.body, '{"a":1}');
         for (const framing of [chunked, { 'content-length': 7 }]) {
           const res = await send(unparsed.port, '{"a":1}', framing);
-          assert.equal(res.status, 500, `${JSON.stringify(framing)}: ${res.text}`);
+          // Fastify has a parser of its own, which keeps no raw bytes.
+          const expected = platform === 'fastify' && !forwardRawBody ? 201 : 500;
+          assert.equal(res.status, expected, `${JSON.stringify(framing)}: ${res.text}`);
         }
         assert.equal((await call(unparsed.port, '/echo', { method: 'POST' })).status, 201);
       } finally {
@@ -413,7 +441,7 @@ describe('routes', () => {
   });
 
   it('adds to Vary and Set-Cookie instead of replacing them', async () => {
-    const s = await startApp(
+    const s = await start(
       { controllers: [PlainController] },
       { forwardResponseHeaders: ['Set-Cookie'] },
       (app) => {
@@ -518,4 +546,6 @@ describe('routes', () => {
     // Programs that a handler starts do not get the socket to Node.js either.
     assert.deepEqual(json.inherited, []);
   });
-});
+};
+
+for (const platform of PLATFORMS) describe(`routes on ${platform}`, routes(platform));

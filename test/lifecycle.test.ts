@@ -9,7 +9,17 @@ import { Body, Controller, Get, Post, ValidationPipe } from '@nestjs/common';
 import { IsInt } from 'class-validator';
 import { GoClient, GoHandler } from '../src/index.js';
 import { PROTOCOL_VERSION } from '../src/protocol.js';
-import { call, fixtureBinary, isAlive, logs, postJson, startApp, until } from './support.js';
+import {
+  call,
+  fixtureBinary,
+  isAlive,
+  logs,
+  PLATFORMS,
+  postJson,
+  startApp,
+  until,
+  type Platform,
+} from './support.js';
 
 @Controller()
 class LifecycleController {
@@ -47,8 +57,8 @@ describe('lifecycle', () => {
     }
   });
 
-  it('cancels the Go request when the client disconnects', async () => {
-    const t = await startApp({ controllers }, { timeoutMs: 60_000 });
+  const cancelsOnDisconnect = async (platform: Platform) => {
+    const t = await startApp({ controllers }, { timeoutMs: 60_000 }, undefined, {}, platform);
     const stats = async () => (await call(t.port, '/slow', { method: 'POST' })).json;
     try {
       const req = get({ host: '127.0.0.1', port: t.port, path: '/slow?ms=50000', agent: false });
@@ -60,7 +70,11 @@ describe('lifecycle', () => {
     } finally {
       await t.close();
     }
-  });
+  };
+  for (const platform of PLATFORMS) {
+    it(`cancels the Go request when the client disconnects, on ${platform}`, () =>
+      cancelsOnDisconnect(platform));
+  }
 
   it('counts the identity towards the deadline, and calls nothing when it comes too late', async () => {
     let wait: Promise<unknown> | undefined;

@@ -255,7 +255,7 @@ that hangs while nothing calls it is not noticed.
 | `timeoutMs`              | 5000           | Deadline of one call                                              |
 | `startupTimeoutMs`       | 10000          | How long the process may take to become ready                     |
 | `shutdownGraceMs`        | 5000           | How long running handlers may take at shutdown                    |
-| `maxRequestBytes`        | 1 MiB          | Express has its own limit too, 100 kB by default                  |
+| `maxRequestBytes`        | 1 MiB          | Nest has its own limit too: 100 kB on Express, 1 MiB on Fastify   |
 | `maxResponseBytes`       | 4 MiB          |                                                                   |
 | `maxConcurrentCalls`     | 128            | Handlers that run at once. Further calls wait                     |
 | `maxQueuedCalls`         | 1024           | Calls that may wait. Further calls get 503 at once                |
@@ -297,8 +297,11 @@ no Go toolchain.
 
 ## Supported versions
 
-Tested in CI on Linux (x64) and macOS (arm64), with Node.js 22, 24 and 26, NestJS 11 and 12 on Express,
-and Go 1.24 and the latest stable release. Fastify is refused at startup. Windows is not supported.
+Tested in CI on Linux (x64) and macOS (arm64), with Node.js 22, 24 and 26, NestJS 11 and 12 on Express
+and Fastify, and Go 1.24 and the latest stable release. Windows is not supported.
+
+On Fastify, a wildcard has no name: read it with `r.PathValue("*")`. Fastify itself answers 400 to an
+empty body that is announced as JSON. HTTP/2 works.
 
 ## Troubleshooting
 
@@ -319,7 +322,7 @@ Postgres setting. Remove it from the URL before you give it to a Go driver.
 
 ## Not there yet
 
-Streaming, multipart and raw bodies, routes generated from folders, Fastify, and Swagger types.
+Streaming, multipart and raw bodies, routes generated from folders, and Swagger types.
 
 ## More
 

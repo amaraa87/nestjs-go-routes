@@ -14,7 +14,7 @@ import {
   type Type,
 } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
-import { FastifyAdapter } from '@nestjs/platform-fastify';
+import { ExpressAdapter } from '@nestjs/platform-express';
 import { GoHandler, GoRoutesModule } from '../src/index.js';
 import { call, fixtureBinary, startApp } from './support.js';
 
@@ -98,15 +98,20 @@ describe('route validation at startup', () => {
     }
   });
 
-  it('rejects platforms other than Express', async () => {
+  it('rejects platforms other than Express and Fastify', async () => {
     @Controller()
     class C {
       @Get() @GoHandler('echo') a() {}
     }
     @Module({ imports: [GoRoutesModule.forRoot({ binary: 'x' })], controllers: [C] })
     class M {}
-    const app = await NestFactory.create(M, new FastifyAdapter(), { abortOnError: false });
-    await assert.rejects(app.init(), /Express platform only, not "fastify"/);
+    class OtherAdapter extends ExpressAdapter {
+      override getType() {
+        return 'other';
+      }
+    }
+    const app = await NestFactory.create(M, new OtherAdapter(), { abortOnError: false });
+    await assert.rejects(app.init(), /supports Express and Fastify, not "other"/);
   });
 
   it('fails to start if GoRoutesModule is not imported', () => {

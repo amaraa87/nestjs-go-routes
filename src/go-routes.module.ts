@@ -18,6 +18,8 @@ import {
 } from './options.js';
 import { Supervisor } from './supervisor.js';
 
+const PLATFORMS: ReadonlySet<string> = new Set(['express', 'fastify']);
+
 /** Shared with the supervisor, which checks every process it starts against it. */
 class RequiredHandlers {
   keys: ReadonlySet<string> = new Set();
@@ -82,8 +84,8 @@ export class GoRoutesModule implements OnModuleInit, OnApplicationShutdown {
     this.required.keys = findBindings(this.discovery, this.scanner);
     // There is no adapter in a standalone application, which has no routes.
     const platform = this.adapterHost.httpAdapter?.getType();
-    if (this.required.keys.size > 0 && platform && platform !== 'express') {
-      throw new Error(`@GoHandler() supports the Express platform only, not "${platform}".`);
+    if (this.required.keys.size > 0 && platform && !PLATFORMS.has(platform)) {
+      throw new Error(`@GoHandler() supports Express and Fastify, not "${platform}".`);
     }
     await this.supervisor.start();
   }

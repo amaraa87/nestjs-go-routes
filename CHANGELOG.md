@@ -5,6 +5,7 @@ Before 1.0, a minor version may change the API.
 ## Unreleased
 
 - Go handlers for `PUT`, `PATCH` and `DELETE`. The executable must be built again to have them.
+- Fastify, next to Express. Before, an application on Fastify was refused at startup.
 - A variable or constant with one of these names in a `route.go` is now refused, as it already was for
   `GET` and `POST`.
 
