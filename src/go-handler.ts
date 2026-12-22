@@ -196,8 +196,9 @@ function bodyFollows(req: HttpRequest): boolean | Promise<boolean> {
   // HTTP/2 needs neither header.
   const { raw } = req;
   if (!raw?.stream || raw.stream.endAfterHeaders) return false;
-  if (req.body !== undefined) return true;
-  // A middleware has read it.
+  // Fastify or a middleware can have read it already. `req.body` does not tell: it is
+  // set for some empty bodies, and missing if a middleware took it.
+  if (raw.readableDidRead) return true;
   if (raw.readableEnded) return false;
   // Fastify does not read a body without a type, or that of a GET. It can still turn
   // out to be empty.
