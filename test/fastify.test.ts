@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import type { ServerResponse } from 'node:http';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import { connect, constants } from 'node:http2';
 import { describe, it } from 'node:test';
 import {
@@ -134,9 +134,24 @@ describe('Fastify', () => {
       assert.equal(await send('POST', 'text/plain'), 201);
       for (const waitMs of [0, 50]) {
         assert.equal(await send('POST', undefined, '', waitMs), 201);
+        assert.equal(await send('POST', 'text/plain', '', waitMs), 201);
         assert.equal(await send('GET', undefined, '', waitMs), 200);
         assert.equal(await send('POST', undefined, '{"a":1}', waitMs), 415);
       }
+    } finally {
+      await t.close();
+    }
+  });
+
+  it('refuses an HTTP/2 body that a middleware has read, because Go would not get it', async () => {
+    const adapter = new FastifyAdapter({ http2: true } as object);
+    const read = (req: IncomingMessage, _res: unknown, next: () => void) =>
+      void req.on('data', () => {}).on('end', next);
+    const t = await startApp({ controllers }, {}, (app) => app.use(read), {}, adapter);
+    try {
+      const headers = { ':method': 'POST', ':path': '/echo' };
+      assert.equal((await http2Call(t.port, headers, '{"a":1}')).status, 415);
+      assert.equal((await http2Call(t.port, headers, '')).status, 201);
     } finally {
       await t.close();
     }
